@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "GitHub Issue & PR workflow panel for DeepSeek Harness: one-click solve sessions and Motty-style push, reply & auto-close.",
+  "description": "PatchPier: From issue to shipped. GitHub Issue and PR workflows for DeepSeek Harness.",
   "exports": {
     ".": "./host.js",
     "./client": "./client.js",

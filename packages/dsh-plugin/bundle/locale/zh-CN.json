@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "GitHub Issue",
-    "description": "跨多仓库浏览 GitHub Issue / PR，一键创建解决会话，读代码核查修复，并按 Motty 风格推送回复与可选自动关闭。"
+    "title": "PatchPier",
+    "description": "补丁码头：跨仓库跟进 GitHub Issue 和 PR，审阅、贡献代码并自定义回复。"
   }
 }

@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { build } from '../node_modules/esbuild/lib/main.js';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -11,20 +10,6 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DSH_SRC = path.join(ROOT, 'packages/dsh-plugin/src');
 const BUNDLE_DIR = path.join(ROOT, 'packages/dsh-plugin/bundle');
 const CLIENT_ID = 'dsh-github-issues';
-
-async function loadEsbuild() {
-  const candidates = [
-    path.join(ROOT, 'node_modules/esbuild/lib/main.js'),
-    '/Users/ccq/ZCProjects/ssh-plugin/node_modules/esbuild/lib/main.js',
-  ];
-  for (const p of candidates) {
-    if (existsSync(p)) {
-      const req = createRequire(import.meta.url);
-      return req(p);
-    }
-  }
-  return await import('esbuild');
-}
 
 function wrapClient(body) {
   return `window.__ModuleLoader__.load({
@@ -49,10 +34,21 @@ function syntaxCheck(file, label) {
 }
 
 async function main() {
-  const { build } = await loadEsbuild();
   const hostOut = path.join(BUNDLE_DIR, 'host.js');
   const clientOut = path.join(BUNDLE_DIR, 'client.js');
   const agyCoreOut = path.join(ROOT, 'packages/agy-plugin/sidecars/github_issues/core.bundle.mjs');
+  const agyWebOut = path.join(ROOT, 'packages/agy-plugin/sidecars/github_issues/web/app.js');
+
+  await build({
+    entryPoints: [path.join(ROOT, 'packages/agy-plugin/sidecars/github_issues/web/agy-entry.mjs')],
+    bundle: true,
+    platform: 'browser',
+    format: 'iife',
+    target: 'es2020',
+    outfile: agyWebOut,
+    logLevel: 'warning',
+    absWorkingDir: ROOT,
+  });
 
   await build({
     entryPoints: [path.join(ROOT, 'packages/core/index.mjs')],
@@ -86,6 +82,7 @@ async function main() {
       format: 'cjs',
       target: 'es2020',
       external: ['react', 'react-dom'],
+      loader: { '.css': 'text' },
       outfile: clientBody,
       logLevel: 'warning',
       absWorkingDir: ROOT,
@@ -101,6 +98,8 @@ async function main() {
   }
 
   syntaxCheck(agyCoreOut, 'core.bundle.mjs');
+  syntaxCheck(path.join(path.dirname(agyCoreOut), 'main.mjs'), 'AGY sidecar');
+  syntaxCheck(path.join(path.dirname(agyCoreOut), 'web/app.js'), 'AGY panel');
   syntaxCheck(hostOut, 'host.js');
   syntaxCheck(clientOut, 'client.js');
 

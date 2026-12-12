@@ -1,0 +1,16 @@
+{
+  "name": "patchpier",
+  "version": "1.0.0",
+  "description": "PatchPier: From issue to shipped. GitHub Issues and PRs for Antigravity, DeepSeek Harness and Codex Desktop.",
+  "skills": "./skills/",
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "PatchPier",
+        "shortDescription": "From issue to shipped.",
+        "logo": "./assets/logo.svg"
+      }
+    }
+  },
+  "mcpServers": "./mcp.json"
+}

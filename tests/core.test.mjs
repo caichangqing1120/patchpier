@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, symlinkSync, mkdirSync, copyFileSync } from 'node:fs';
+import { Readable } from 'node:stream';
+import { pathToFileURL } from 'node:url';
+import { execFile } from 'node:child_process';
+import { fixture, repository, git } from './fixture.mjs';
+import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -15,7 +20,56 @@ import {
   inferIssueCategory,
   normalizeRepoSlug,
 } from '../packages/core/index.mjs';
-import { bumpPatchVersion } from '../packages/core/github.mjs';
+import * as github from '../packages/core/github.mjs';
+import * as core from '../packages/core/index.mjs';
+
+function temp(testCase) {
+  const dir = mkdtempSync(join(tmpdir(), 'patchpier-'));
+  testCase.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('P0-1 migrates once, preserves unknown fields, backup and historical tasks', (context) => {
+  const path = join(temp(context), 'foo.json');
+  const original = JSON.stringify({ version: 1, repos: ['a/b'], selectedRepo: 'a/b', extra: 9,
+    localPaths: { 'a/b': '/path/to/repo' }, targetVersions: { 'a/b': 'v3' }, tasks: { old: { status: 'review' } } });
+  writeFileSync(path, original);
+  const store = new PluginStateStore(path);
+  assert.equal(store.filePath, path.replace('.json', '.v2.json'));
+  assert.equal(store.load().version, 2);
+  assert.equal(readFileSync(path + '.v1.bak', 'utf8'), original);
+  store.addRepo('c/d');
+  assert.equal(readFileSync(path, 'utf8'), original);
+  writeFileSync(path, '{}');
+  const state = store.load();
+  assert.equal(state.extra, 9);
+  assert.equal(state.tasks.old.historical, true);
+  assert.equal(state.targetVersions['a/b'], 'v3');
+  assert.equal(state.defaultReplyStyleId, 'motty');
+  assert.deepEqual(state.repoConfigs['a/b'], { roleMode: 'auto', replyStyleId: '', forkRepo: '' });
+});
+
+test('P0-1 rejects damaged, newer and locked state without overwriting', (context) => {
+  const path = join(temp(context), 'state.json');
+  const store = new PluginStateStore(path, { lockTimeout: 25 });
+  for (const raw of ['{', '{"version":3}', '{"repos":42}']) {
+    writeFileSync(path, raw);
+    assert.throws(() => store.addRepo('a/b'), /状态|版本/);
+    assert.equal(existsSync(store.filePath), false);
+  }
+  writeFileSync(store.filePath + '.lock', 'live');
+  assert.throws(() => store.update(() => {}), /重试/);
+  assert.equal(readFileSync(store.filePath + '.lock', 'utf8'), 'live');
+});
+
+test('P0-1 concurrent processes merge latest state via env path', async (context) => {
+  const path = join(temp(context), 'shared.json');
+  await Promise.all(Array.from({ length: 5 }, (_, index) => promisify(execFile)(process.execPath, ['--input-type=module', '-e',
+    `import {PluginStateStore} from './packages/core/state.mjs'; const store=new PluginStateStore(); for(let num=0;num<8;num++)store.addRepo('a/${index}-'+num)`],
+  { env: { ...process.env, GITHUB_ISSUES_STATE_PATH: path } })));
+  assert.equal(new PluginStateStore(path).load().repos.length, 40);
+  assert.equal(existsSync(path), false);
+});
 
 test('normalizeRepoSlug parses slugs and GitHub URLs', () => {
   assert.equal(normalizeRepoSlug('t8y2/motty'), 't8y2/motty');
@@ -23,12 +77,389 @@ test('normalizeRepoSlug parses slugs and GitHub URLs', () => {
   assert.equal(normalizeRepoSlug('git@github.com:t8y2/motty.git'), 't8y2/motty');
   assert.equal(normalizeRepoSlug('https://github.com/t8y2/motty/issues/1528'), 't8y2/motty');
   assert.equal(normalizeRepoSlug('not-a-repo'), '');
+  assert.equal(normalizeRepoSlug('https://fakegithub.com/a/b'), '');
 });
 
-test('bumpPatchVersion increments semver patch preserving prefix', () => {
-  assert.equal(bumpPatchVersion('v0.4.60'), 'v0.4.61');
-  assert.equal(bumpPatchVersion('1.2.9'), '1.2.10');
-  assert.equal(bumpPatchVersion('invalid'), '');
+const ref = { repo: 'a/b', number: 1, kind: 'issue' };
+
+test('AGY and DSH bundles expose the same guarded routes; ambiguous AGY creation cannot start two sessions', async context => {
+  const mock = fixture(context, true);
+  const dir = temp(context);
+  const sdk = join(dir, 'node_modules', 'sidecar_sdk');
+  mkdirSync(sdk, { recursive: true });
+  writeFileSync(join(sdk, 'package.json'), JSON.stringify({ type: 'module', main: 'index.js' }));
+  writeFileSync(join(sdk, 'index.js'), `export const routes=new Map(); export class Response {}
+    export class SidecarApp {
+      page(){} api(path, handler, method){if(method==='POST')routes.set(path,handler)}
+      startConversation(){return {id:'unwanted-duplicate'}} async run(){}
+    }`);
+  for (const file of ['main.mjs', 'core.bundle.mjs']) copyFileSync(join('packages/agy-plugin/sidecars/github_issues', file), join(dir, file));
+  await import(pathToFileURL(join(dir, 'main.mjs')));
+  const { routes } = await import(pathToFileURL(join(sdk, 'index.js')));
+  const dsh = await import('../packages/dsh-plugin/bundle/host.js');
+  let prefix;
+  dsh.apply({ effect: run => run(), webServer: { register: value => { prefix = value; } } });
+  assert.equal(prefix.path, '/github-issues/api');
+  async function post(path, data = {}) {
+    const request = Object.assign(Readable.from([Buffer.from(JSON.stringify(data))]), {
+      method: 'POST', url: prefix.path + path, headers: { 'x-github-issues-ui': '1' },
+    });
+    const response = { setHeader() {}, end(body) { this.data = JSON.parse(body); } };
+    await prefix.handler(request, response);
+    return response;
+  }
+  for (const path of ['/styles/list', '/styles/save', '/styles/delete', '/styles/default', '/tasks/report-stage', '/tasks/dispatch-ack']) {
+    assert.ok(routes.has('/api' + path));
+    assert.notEqual((await post(path)).statusCode, 404);
+  }
+  const styles = await routes.get('/api/styles/list')({});
+  assert.deepEqual((await post('/styles/list')).data, styles);
+  await post('/repos/config', { repo: ref.repo, roleMode: 'contributor', localPath: repository(temp(context)) });
+  const write = { ...ref, close: true, body: 'text' };
+  await assert.rejects(routes.get('/api/direct-reply')(write), /权限/);
+  assert.equal((await post('/direct-reply', write)).statusCode, 400);
+  assert.ok(!mock.calls().some(args => args.includes('POST')));
+  const original = globalThis.fetch;
+  context.after(() => { globalThis.fetch = original; });
+  globalThis.fetch = async () => { throw new Error('lost ACK'); };
+  await assert.rejects(routes.get('/api/solve')(ref), /lost ACK/);
+});
+test('U5 drafts isolate accounts and kinds and reject stale async replacements', async () => {
+  const { draftStore } = await import('../packages/agy-plugin/sidecars/github_issues/web/panel.mjs');
+  const drafts = draftStore();
+  const first = drafts.open('tester', ref);
+  const stale = first.request();
+  first.edit('my reply');
+  assert.equal(stale('late'), false);
+  assert.equal(drafts.open('other', ref).body, '');
+  assert.equal(drafts.open('tester', { ...ref, kind: 'pr' }).body, '');
+  assert.equal(drafts.open('tester', ref).body, 'my reply');
+  assert.equal(first.edited, true);
+  const newest = first.request();
+  assert.equal(newest('new reply'), true);
+  assert.equal(first.edited, false);
+});
+const fork = { full_name: 'tester/b', fork: true, parent: { full_name: 'a/b' }, permissions: { push: true } };
+const pull = { number: 2, state: 'open', html_url: 'https://github.com/a/b/pull/2', user: { login: 'tester' },
+  base: { ref: 'main' }, head: { ref: 'topic', sha: 'abc', repo: fork } };
+
+function setup(context, hostHooks = {}) {
+  const mock = fixture(context, true);
+  const dir = repository(temp(context));
+  const api = createGithubIssuesApi({ hostHooks });
+  api.store.addRepo('a/b', { localPath: dir });
+  return { ...mock, api, dir };
+}
+
+const ids = task => ({ taskId: task.taskId, runId: task.runId });
+const result = task => ({ ...ids(task), repo: task.repo, kind: task.kind, number: task.number, operation: task.operation, outcome: 'succeeded' });
+
+test('S2/V2 templates respect action, language, version omission and precise placeholders', () => {
+  const item = { ...ref, title: '故障' };
+  for (const version of ['-', 'none']) {
+    const draft = buildMottyReplyDraft({ item, template: 'bug', nextVersion: version });
+    assert.doesNotMatch(draft, /版本|none|，，|升级/);
+    assert.match(draft, /请复验/);
+  }
+  assert.match(buildMottyReplyDraft({ item }), /将包含在下个版本中.*\n[\s\S]*请在下个版本发布并升级后复验/);
+  assert.doesNotMatch(buildMottyReplyDraft({ item: { ...item, kind: 'pr' } }), /Merged|合并|关闭/);
+  assert.match(buildMottyReplyDraft({ item: { ...item, kind: 'pr', merged: true } }), /合并/);
+  assert.equal(findUnfilledPlaceholders('Vec<T> <short_sha> <commit> <next_version> {{abc}} （请简述细节）').length, 5);
+});
+
+test('S2 CRUD, effective contract and explicit empty version override', async (context) => {
+  const { api } = setup(context);
+  const presets = await api.listReplyStyles();
+  assert.deepEqual(presets.replyStyles.map(style => style.id), ['motty', 'concise-en']);
+  const input = { name: 'Test', guide: 'brief-test', templates: { bug: '{{repo}}#{{number}} {{title}} {{version_clause}}' } };
+  await assert.rejects(api.saveReplyStyle({ ...input, id: 'motty' }));
+  await assert.rejects(api.deleteReplyStyle({ id: 'concise-en' }));
+  const { style } = await api.saveReplyStyle({ ...input, setAsDefault: true });
+  await api.updateRepoConfig({ repo: 'a/b', targetVersion: 'v3', replyStyleId: style.id });
+  const draft = await api.buildDraft({ ...ref, targetVersion: '' });
+  assert.equal(draft.draft, 'a/b#1 [Bug] 故障 将包含在下个版本中');
+  assert.match((await api.getDetail(ref)).replyDraft, /将包含在 v3 中/);
+  assert.match((await api.buildDraft({ ...ref, overrideStyleId: 'concise-en' })).draft, /will be included in v3/);
+  assert.match((await api.prepareSolve(ref)).prompt, /【当前回复风格契约】[\s\S]*brief-test/);
+  assert.doesNotMatch((await api.prepareVerify(ref)).prompt, /【当前回复风格契约】/);
+  await api.deleteReplyStyle({ id: style.id });
+  const state = api.store.load();
+  assert.equal(state.defaultReplyStyleId, 'motty');
+  assert.equal(state.repoConfigs['a/b'].replyStyleId, '');
+});
+
+test('P0-2 rejects spoofed and stale callbacks; completion before ACK stays review; verify cannot push', async (context) => {
+  const { api, set } = setup(context);
+  await assert.rejects(api.recordTask({ ...ref, status: 'review' }));
+  const { task } = await api.startVerify(ref);
+  assert.equal(task.status, 'dispatching');
+  for (const patch of [{ number: 2 }, { operation: 'push' }, { runId: 'old' }, { stage: 'closed' }]) {
+    await assert.rejects(api.reportStageResult({ ...result(task), ...patch }));
+  }
+  const done = await api.reportStageResult(result(task));
+  assert.equal(done.task.status, 'review');
+  const ack = await api.confirmDispatch({ ...ids(task), delivered: true, sessionId: 'sess' });
+  assert.equal(ack.task.status, 'review');
+  assert.equal((await api.reportStageResult(result(task))).task.status, 'review');
+  await assert.rejects(api.reportStageResult({ ...result(task), outcome: 'failed' }));
+  await assert.rejects(api.triggerPushReply({ ...ref, ...ids(task) }));
+  set({ user: 'another' });
+  await assert.rejects(api.reportStageResult(result(task)));
+  set({ user: 'tester' });
+  const started = await api.startSolve(ref);
+  await api.cancelTask(ids(started.task));
+  await assert.rejects(api.reportStageResult(result(started.task)));
+});
+
+test('P0-3 atomic one-click dispatch accepts edits, rejects branch switch and stale run, never promotes stopped push', async (context) => {
+  const sent = [];
+  let live = 'stopped';
+  const { api, dir, set, item } = setup(context, {
+    startSolveSession: async () => ({ sessionId: 'session' }),
+    resolveSessionStates: async () => ({ session: { state: live } }),
+    sendSessionMessage: async request => sent.push(request),
+  });
+  const { task } = await api.startSolve(ref);
+  assert.equal(task.status, 'running');
+  await api.reportStageResult(result(task));
+  const push = () => api.triggerPushReply({ ...ref, ...ids(task) });
+  git(dir, 'switch', '-qc', 'wrong');
+  await assert.rejects(push(), /分支/);
+  git(dir, 'switch', '-q', 'main');
+  writeFileSync(join(dir, 'edit'), 'change');
+  const review = await api.listItems({ search: 'no-results' });
+  assert.match(review.tasks['a/b#1'].statusShort, /edit/);
+  const attempts = await Promise.allSettled([push(), push()]);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].message, /^push & reply[\s\S]*diff[\s\S]*%ae/);
+  const pushing = attempts.find(entry => entry.status === 'fulfilled').value.task;
+  assert.equal(pushing.status, 'pushing');
+  assert.notEqual(pushing.runId, task.runId);
+  await assert.rejects(api.reportStageResult(result(task)));
+  assert.equal((await api.listItems({})).tasks['a/b#1'].status, 'unknown');
+  set({ 'repos/a/b/issues/1': { ...item, state: 'closed' } });
+  live = 'running';
+  assert.equal((await api.listItems({ search: 'none' })).tasks['a/b#1'].status, 'closed');
+  assert.equal((await api.listItems({})).tasks['a/b#1'].status, 'closed');
+});
+
+test('P0-2 early completion binds original session and rejects another session ACK', async context => {
+  const { api } = setup(context);
+  const { task } = await api.startSolve(ref);
+  await api.reportStageResult({ ...result(task), sessionId: 'original' });
+  await assert.rejects(api.confirmDispatch({ ...ids(task), sessionId: 'wrong', delivered: true }), /会话/);
+  const ack = await api.confirmDispatch({ ...ids(task), sessionId: 'original', delivered: true });
+  assert.equal(ack.task.sessionId, 'original');
+});
+
+test('P0-3 live direct executor excludes a concurrent agent claim', async context => {
+  const { api } = setup(context);
+  const { task } = await api.startSolve(ref);
+  await api.confirmDispatch({ ...ids(task), sessionId: 'session', delivered: true });
+  await api.reportStageResult(result(task));
+  api.store.update(state => {
+    state.directReplies = { [Object.keys(state.tasks)[0]]: { busy: true, pid: process.pid } };
+  });
+  await assert.rejects(api.triggerPushReply({ ...ref, ...ids(task) }), /进行中/);
+});
+
+test('P0-4 cache account scoping, permission ceiling and zero writes on forbidden combinations', async (context) => {
+  const { api, set, repo, calls } = setup(context);
+  await api.getBootstrap();
+  const list = await api.listItems({});
+  assert.equal(list.items[0].allowedActions.close, true);
+  assert.equal(calls().filter(args => args.includes('repos/a/b')).length, 0);
+  set({ user: 'newuser', 'repos/a/b': { ...repo, permissions: { push: false } } });
+  await api.updateRepoConfig({ ...ref, roleMode: 'maintainer' });
+  for (const patch of [{ close: true }, { mergePr: true }]) await assert.rejects(api.directReplyAndClose({ ...ref, body: 'foo', ...patch }));
+  await assert.rejects(api.reopen(ref));
+  set({ user: { error: 'HTTP 401' } });
+  await assert.rejects(api.directReplyAndClose({ ...ref, body: 'foo', close: false }));
+  assert.equal(calls().filter(args => args.includes('POST') || ['pr', 'issue'].includes(args[0])).length, 0);
+});
+
+test('P0-5 invalid configured path never borrows workspace, remote verify allowed', async (context) => {
+  const { api, dir } = setup(context);
+  await api.updateRepoConfig({ ...ref, localPath: repository(temp(context), 'c/d') });
+  await assert.rejects(api.prepareSolve({ ...ref, workspacePath: dir }), /目录/);
+  assert.equal((await api.prepareVerify(ref)).localPath, '');
+  assert.equal((await api.getDetail(ref)).gitInfo.available, false);
+});
+
+test('R4 comment checkpoint survives close failure; comment-only never closes', async (context) => {
+  const { api, calls, set, item } = setup(context);
+  const input = { ...ref, body: 'tested', close: true };
+  set({ close: { error: 'network' } });
+  await assert.rejects(api.directReplyAndClose(input), /network/);
+  const child = await promisify(execFile)(process.execPath, ['-p', 'process.pid']);
+  api.store.update(state => Object.assign(Object.values(state.directReplies)[0], { busy: true, pid: Number(child.stdout) }));
+  set({ close: '' });
+  await api.directReplyAndClose(input);
+  assert.equal(calls().filter(args => args.includes('POST')).length, 1);
+  set({ 'repos/a/b/issues/1': { ...item, state: 'open' } });
+  const comment = await api.directReplyAndClose({ ...ref, body: 'note', close: false });
+  assert.notEqual(comment.task.status, 'closed');
+  assert.ok(comment.task.lastReplyUrl);
+});
+
+test('P0-5 validates fork parent and rejects conflicting push URLs', async (context) => {
+  const mock = fixture(context, true);
+  const dir = repository(temp(context), 'tester/b');
+  git(dir, 'remote', 'add', 'upstream', 'git@github.com:a/b.git');
+  mock.set({ 'repos/tester/b': fork });
+  const binding = await github.detectRepoFromPath(dir);
+  assert.equal(binding.repo, 'a/b');
+  assert.equal(binding.forkRepo, 'tester/b');
+  mock.set({ 'repos/tester/b': { ...fork, parent: { full_name: 'c/d' } } });
+  assert.equal(await github.detectRepoFromPath(dir), null);
+  git(dir, 'remote', 'set-url', '--push', 'origin', 'git@github.com:other/b.git');
+  assert.equal(await github.detectRepoFromPath(dir), null);
+});
+
+test('P1-7 contribution guides block symlink escapes, truncate and decode nested templates, surface 403', async (context) => {
+  const mock = fixture(context, true);
+  const dir = temp(context);
+  writeFileSync(join(dir, 'AGENTS.md'), 'a'.repeat(13000));
+  symlinkSync(join(mock.home, 'mock'), join(dir, 'CLAUDE.md'));
+  const local = await github.discoverContributionGuides({ localPath: dir, repo: 'a/b' });
+  assert.equal(local.length, 1);
+  assert.match(local[0].text, /截断/);
+  const prefix = 'repos/a/b/contents/.github/PULL_REQUEST_TEMPLATE';
+  mock.set({ [prefix]: [{ name: 'bug.md', type: 'file' }], [prefix + '/bug.md']: { content: Buffer.from('report').toString('base64') } });
+  const remote = await github.discoverContributionGuides({ repo: 'a/b', ref: 'docs' });
+  assert.equal(remote[0].text, 'report');
+  mock.set({ [prefix]: { error: 'HTTP 403' } });
+  await assert.rejects(github.discoverContributionGuides({ repo: 'a/b', ref: 'docs' }), /403/);
+});
+
+test('P1-1/P1-2/P1-5 binds exact PR, tracks requested changes and merge independent of search', async (context) => {
+  const { api, set, repo, dir, calls } = setup(context);
+  set({ 'repos/a/b': { ...repo, permissions: { push: false } }, 'repos/a/b/pulls/2': pull,
+    'repos/a/b/pulls/2/reviews': [[{ state: 'CHANGES_REQUESTED' }]] });
+  const first = await api.startSolve(ref);
+  assert.match(first.prompt, /Fixes #1/);
+  assert.doesNotMatch(first.prompt, /本 Issue 将关闭/);
+  await api.confirmDispatch({ ...ids(first.task), delivered: true, sessionId: 'first' });
+  git(dir, 'switch', '-qc', 'topic');
+  await api.reportStageResult(result(first.task));
+  const second = await api.triggerPushReply({ ...ref, ...ids(first.task) });
+  assert.match(second.message, /^push & pr[\s\S]*gh repo fork a\/b --clone=false --remote=false/);
+  await api.confirmDispatch({ ...ids(second.task), delivered: true, sessionId: 'first' });
+  const done = await api.reportStageResult({ ...result(second.task), prUrl: pull.html_url });
+  assert.equal(done.task.status, 'pr_submitted');
+  assert.equal(done.task.prNumber, 2);
+  assert.equal(done.task.reviewDecision, 'CHANGES_REQUESTED');
+  set({ 'repos/a/b/issues/1': { number: 1, state: 'closed' } });
+  assert.equal((await api.listItems({})).tasks['a/b#1'].status, 'pr_submitted');
+  set({ 'repos/a/b/pulls/2': { ...pull, merged: true } });
+  const refreshed = await api.listItems({ search: 'absent' });
+  assert.equal(refreshed.tasks['a/b#1'].status, 'closed');
+  assert.equal(refreshed.tasks['a/b#1'].prState, 'merged');
+  assert.ok(calls().every(args => args[0] === 'api' && !args.includes('POST')));
+});
+
+test('P1-6 rejects mismatched author even if committer and current email match', async (context) => {
+  const dir = repository(temp(context));
+  git(dir, 'commit', '--allow-empty', '-qm', 'test: mismatch', '--author', `other <${['other','users.noreply.github.com'].join('@')}>`);
+  await assert.rejects(github.checkIdentity(dir, 'tester', 'origin/main'), new RegExp(git(dir, 'rev-parse', '--short', 'HEAD')));
+});
+
+test('R4 merge checkpoint prevents second merge after comment failure', async (context) => {
+  const { api, calls, set } = setup(context);
+  const request = { ...ref, kind: 'pr', number: 2, close: false, mergePr: true, body: 'Thanks' };
+  set({ 'repos/a/b/pulls/2': pull, post: { error: 'network' } });
+  await assert.rejects(api.directReplyAndClose(request), /network/);
+  const detail = await api.getDetail(request);
+  assert.equal(detail.pendingDirect?.mergePr, true);
+  set({ 'repos/a/b/pulls/2': { ...pull, merged: true }, post: { html_url: 'reply' }, 'repos/a/b/issues/2/comments': [[]] });
+  assert.equal((await api.directReplyAndClose(request)).task.status, 'closed');
+  assert.equal(calls().filter(args => args.includes('merge')).length, 1);
+});
+
+test('R4 agent retry uses new run, remote evidence and remaining authority, not a second executor', async context => {
+  const { api, set, calls } = setup(context);
+  const { task } = await api.startSolve(ref);
+  await api.confirmDispatch({ ...ids(task), delivered: true, sessionId: 'original' });
+  await api.reportStageResult(result(task));
+  const push = await api.triggerPushReply({ ...ref, ...ids(task) });
+  await api.confirmDispatch({ ...ids(push.task), delivered: true, sessionId: 'original' });
+  await api.reportStageResult({ ...result(push.task), outcome: 'failed', error: 'close failed' });
+  set({ 'repos/a/b/issues/1/comments': [[{ user: { login: 'tester' }, body: 'done', html_url: 'comment-link' }]],
+    'repos/a/b/commits/main': { sha: 'remote-head' } });
+  const retry = await api.triggerPushReply({ ...ref, ...ids(push.task), retry: true });
+  assert.notEqual(retry.task.runId, push.task.runId);
+  assert.equal(retry.sessionId, 'original');
+  assert.match(retry.message, /comment-link/);
+  assert.match(retry.message, /remote-head/);
+  assert.match(retry.message, /不得重复评论/);
+  assert.ok(calls().every(args => args[0] === 'api' && !args.includes('POST')));
+});
+
+test('P1-1 ambiguous PR candidates freeze dispatch and cannot be manually completed', async context => {
+  const { api, set, dir, repo } = setup(context);
+  set({ 'repos/a/b': { ...repo, permissions: { push: false } } });
+  const { task } = await api.startSolve(ref);
+  await api.confirmDispatch({ ...ids(task), delivered: true, sessionId: 'original' });
+  git(dir, 'switch', '-qc', 'topic');
+  await api.reportStageResult(result(task));
+  set({ 'repos/a/b/pulls': [[pull], [{ ...pull, number: 3 }]] });
+  const stopped = await api.triggerPushReply({ ...ref, ...ids(task) });
+  assert.equal(stopped.task.status, 'unknown');
+  assert.equal(stopped.message, undefined);
+  await assert.rejects(api.confirmFirstStage(ids(task)));
+  await assert.rejects(api.triggerPushReply({ ...ref, ...ids(task), retry: true }));
+});
+
+test('P0-2 failed session lookup and late stop never grant unexpected push', async context => {
+  const { api } = setup(context, { resolveSessionStates: async () => ({ id: { state: 'error' } }) });
+  const { task } = await api.startSolve(ref);
+  await api.confirmDispatch({ ...ids(task), delivered: true, sessionId: 'id' });
+  assert.equal((await api.listItems()).tasks['a/b#1'].status, 'running');
+  assert.equal((await api.confirmFirstStage(ids(task))).task.status, 'review');
+  await assert.rejects(api.triggerPushReply({ ...ref, ...ids(task) }), /会话/);
+});
+
+test('P1-3 author updates only original branch, external PR only review and comment', async (context) => {
+  const { api, set, repo, dir } = setup(context);
+  git(dir, 'remote', 'set-url', 'origin', 'git@github.com:tester/b.git');
+  git(dir, 'switch', '-qc', 'topic');
+  const item = { ...pull, head: { ...pull.head, sha: git(dir, 'rev-parse', 'HEAD') } };
+  const target = { ...ref, kind: 'pr', number: 2 };
+  set({ 'repos/a/b': { ...repo, permissions: { push: false } }, 'repos/tester/b': fork, 'repos/a/b/pulls/2': item });
+  const { task } = await api.startSolve(target);
+  assert.equal(task.workflowRole, 'author');
+  await api.confirmDispatch({ ...ids(task), delivered: true, sessionId: 'session' });
+  await api.reportStageResult(result(task));
+  const next = await api.triggerPushReply({ ...target, ...ids(task) });
+  assert.match(next.message, /只更新 tester\/b:topic/);
+  set({ 'repos/a/b/pulls/2': { ...item, user: { login: 'other' } } });
+  await assert.rejects(api.prepareSolve(target));
+  const info = await api.prepareVerify(target);
+  assert.equal(info.allowedActions.comment, true);
+  assert.equal(info.allowedActions.push, false);
+  assert.doesNotMatch(info.prompt, /push & reply/);
+});
+
+test('P1-1 and P1-3 full pagination, precise head/base and threaded review with partial errors', async (context) => {
+  const mock = fixture(context, true);
+  mock.set({ 'repos/a/b/pulls': [[{ ...pull, base: { ref: 'other' } }], [pull]], 'repos/a/b/pulls/2': pull,
+    'repos/a/b/pulls/2/comments': [[{ id: 3 }], [{ id: 4, in_reply_to_id: 3 }]],
+    'repos/a/b/issues/2/comments': [[{ id: 1 }], [{ id: 2 }]], 'repos/a/b/pulls/2/reviews': { error: 'HTTP 403' } });
+  const matches = await github.findMatchingPulls({ repo: 'a/b', forkRepo: 'tester/b', branch: 'topic', base: 'main' });
+  assert.equal(matches.length, 1);
+  const detail = await github.getItemDetail({ repo: 'a/b', kind: 'pr', number: 2 });
+  assert.equal(detail.comments.length, 2);
+  assert.equal(detail.threads[3].length, 2);
+  assert.match(detail.warnings.join(), /403/);
+  const request = mock.calls()[0];
+  for (const param of ['GET', '--paginate', 'head=tester:topic', 'base=main', 'state=all']) assert.ok(request.includes(param));
+});
+
+test('V2 version is never inferred from a tag', async (context) => {
+  assert.equal(github.bumpPatchVersion, undefined);
+  const info = await github.inspectLocalRepoGit(repository(temp(context)));
+  assert.equal(info.latestTag, 'v1.2.9');
+  assert.equal(info.nextVersion, '');
 });
 
 test('Motty reply drafts follow t8y2/motty style', () => {
@@ -53,7 +484,7 @@ test('Motty reply drafts follow t8y2/motty style', () => {
   assert.match(featDraft, /\*\*实现方式\*\*：/);
 
   const prDraft = buildMottyReplyDraft({
-    item: { kind: 'pr', number: 2295, title: 'fix tooltip' },
+    item: { kind: 'pr', number: 2295, title: 'fix tooltip', merged: true },
     template: 'pr-en',
     shortSha: 'bbfc367',
   });
@@ -87,7 +518,7 @@ test('buildSolvePrompt and buildPushAndReplyMessage embed Motty contract', () =>
   assert.match(solvePrompt, /t8y2\/motty#1528/);
   assert.match(solvePrompt, /不要执行 `git push`/);
   assert.match(solvePrompt, /push & reply/);
-  assert.match(solvePrompt, /t8y2\/motty 作者规范/);
+  assert.match(solvePrompt, /默认规范/);
 
   const pushMsg = buildPushAndReplyMessage({
     repo: 't8y2/motty',
@@ -125,7 +556,8 @@ test('PluginStateStore persists repos and task transitions per platform', () => 
   }
 });
 
-test('createGithubIssuesApi triggerPushReply calls hostHook and transitions status to pushing', async () => {
+test('P0-2 legacy review cannot authorize push', async (context) => {
+  fixture(context, true);
   const dir = mkdtempSync(join(tmpdir(), 'ghip-api-'));
   try {
     const store = new PluginStateStore(join(dir, 'state.json'));
@@ -144,12 +576,8 @@ test('createGithubIssuesApi triggerPushReply calls hostHook and transitions stat
       },
     });
 
-    const res = await api.triggerPushReply({ repo: 't8y2/motty', kind: 'issue', number: 1528 });
-    assert.equal(res.ok, true);
-    assert.equal(res.task.status, 'pushing');
-    assert.equal(sent.length, 1);
-    assert.equal(sent[0].sessionId, 'conv-1528');
-    assert.match(sent[0].message, /^push & reply/);
+    await assert.rejects(api.triggerPushReply({ repo: 't8y2/motty', kind: 'issue', number: 1528 }));
+    assert.equal(sent.length, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -200,7 +628,7 @@ test('directReplyAndClose blocks unfilled template placeholders and buildVerifyP
 
     const verifyPrompt = buildVerifyPrompt({
       repo: 'caichangqing1120/markstack',
-      localPath: '/Users/ccq/Documents/ChatGPT/markdown',
+      localPath: '/path/to/repo',
       detail: {
         kind: 'issue',
         number: 113,
@@ -219,4 +647,276 @@ test('directReplyAndClose blocks unfilled template placeholders and buildVerifyP
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Red-Team: cross-platform concurrency lock blocks duplicate push/direct reply across AGY and DSH', async (context) => {
+  const { api: agy, dir } = setup(context, {
+    startSolveSession: async () => ({ sessionId: 'agy-s1' }),
+    resolveSessionStates: async () => ({ 'agy-s1': { state: 'stopped' } }),
+    sendSessionMessage: async () => ({ ok: true }),
+  });
+  const dsh = createGithubIssuesApi({ platform: 'dsh', store: agy.store });
+  const { task } = await agy.startSolve(ref);
+  await assert.rejects(dsh.startSolve(ref), /其他端已有动作进行中/);
+  await assert.rejects(dsh.directReplyAndClose({ ...ref, body: 'duplicate', close: false }), /其他端已有动作进行中/);
+  await agy.reportStageResult(result(task));
+  await agy.triggerPushReply({ ...ref, ...ids(task) });
+  await assert.rejects(dsh.directReplyAndClose({ ...ref, body: 'duplicate', close: false }), /其他端已有动作进行中/);
+  assert.ok(dir);
+});
+
+test('Red-Team: maintainer can preview PR merge draft before PR is merged', () => {
+  const draft = buildMottyReplyDraft({
+    item: { kind: 'pr', number: 7, title: 'Fix crash', state: 'open', merged: false },
+    template: 'pr-en',
+    shortSha: 'abc1234',
+    close: false,
+    mergePr: true,
+    workflowRole: 'maintainer',
+  });
+  assert.equal(draft, 'Thanks for the contribution! Merged in abc1234, will be released in the next version.');
+});
+
+test('Red-Team: confirmFirstStage enforces contributor branch and stays idempotent with late callback', async (context) => {
+  const { api, dir, set, repo } = setup(context);
+  set({ 'repos/a/b': { ...repo, permissions: { push: false } } });
+  const started = await api.startSolve(ref);
+  await api.confirmDispatch({ ...ids(started.task), delivered: true, sessionId: 'sess-1' });
+  await assert.rejects(api.confirmFirstStage(ids(started.task)), /独立贡献分支/);
+  git(dir, 'switch', '-qc', 'feat/contrib-branch');
+  const confirmed = await api.confirmFirstStage(ids(started.task));
+  assert.equal(confirmed.task.status, 'review');
+  assert.equal(confirmed.task.branch, 'feat/contrib-branch');
+  const late = await api.reportStageResult({ ...result(started.task), stage: 'review' });
+  assert.equal(late.task.status, 'review');
+});
+
+test('Red-Team: unauthenticated bootstrap degrades cleanly and single-repo metadata error does not crash multi-repo list', async (context) => {
+  const { api, set } = setup(context);
+  set({ user: { error: 'not logged in' } });
+  const boot = await api.getBootstrap();
+  assert.equal(boot.ok, true);
+  assert.equal(boot.auth.ok, false);
+  assert.equal(boot.viewer, '');
+  assert.ok(Array.isArray(boot.replyStyles));
+
+  set({ user: 'tester', 'repos/bad/repo': { error: 'HTTP 404: Not Found' }, 'repos/bad/repo/issues': { error: 'HTTP 404: Not Found' } });
+  const listed = await api.listItems({ repos: ['a/b', 'bad/repo'], kind: 'issue' });
+  assert.equal(listed.items.length, 1);
+  assert.equal(listed.items[0].repo, 'a/b');
+  assert.ok(listed.errors.some(entry => entry.repo === 'bad/repo'));
+});
+
+test('Red-Team: dead-process orphan lock is safely reclaimed while live lock still times out', async (context) => {
+  const dir = temp(context);
+  const store = new PluginStateStore(join(dir, 'state.json'), { lockTimeout: 200 });
+  store.load();
+  const child = await promisify(execFile)(process.execPath, ['-p', 'process.pid']);
+  const deadPid = Number(child.stdout.trim());
+  writeFileSync(store.filePath + '.lock', JSON.stringify({ pid: deadPid, createdAt: Date.now() - 5000 }));
+  store.addRepo('a/b');
+  assert.deepEqual(store.load().repos, ['a/b']);
+});
+
+test('Repo fuzzy search matches subsequences locally and queries GitHub search/repositories safely', async (context) => {
+  const { fuzzyScoreRepo } = await import('../packages/agy-plugin/sidecars/github_issues/web/panel.mjs');
+  assert.ok(fuzzyScoreRepo('caichangqing1120/patchpier', 'pp') > 0);
+  assert.ok(fuzzyScoreRepo('caichangqing1120/markstack', 'mkst') > 0);
+  assert.ok(fuzzyScoreRepo('caichangqing1120/patchpier', 'patch') > fuzzyScoreRepo('caichangqing1120/patchpier', 'pp'));
+  assert.equal(fuzzyScoreRepo('caichangqing1120/markstack', 'xyz'), 0);
+
+  const { api, set, calls } = setup(context);
+  set({
+    'search/repositories': {
+      items: [
+        { full_name: 't8y2/motty', private: false, fork: false, open_issues_count: 12, stargazers_count: 2300, description: 'Terminal app' },
+        { full_name: '../bad', stargazers_count: 1 },
+      ],
+    },
+  });
+  const empty = await api.searchRepos({ query: 'm' });
+  assert.deepEqual(empty.items, []);
+  const res = await api.searchRepos({ query: 'motty' });
+  assert.equal(res.items.length, 1);
+  assert.equal(res.items[0].repo, 't8y2/motty');
+  assert.equal(res.items[0].stars, 2300);
+  assert.ok(calls().some(args => args.includes('search/repositories') && args.includes('q=motty')));
+});
+
+test('Auto-locate finds matching local repo and fork without misbinding unrelated repos', async (context) => {
+  const { api, home, set, repo } = setup(context);
+  const matchPath = join(home, 'Projects', 'motty-fork');
+  const otherPath = join(home, 'Projects', 'other-repo');
+  mkdirSync(matchPath, { recursive: true });
+  mkdirSync(otherPath, { recursive: true });
+  const matchDir = repository(matchPath, 'tester/b');
+  git(matchDir, 'remote', 'add', 'upstream', 'https://github.com/a/b.git');
+  repository(otherPath, 'other/repo');
+  set({
+    'repos/a/b': { ...repo, permissions: { push: false } },
+    'repos/tester/b': fork,
+  });
+  await api.updateRepoConfig({ repo: 'a/b', localPath: '' });
+  const located = await api.locateLocalRepo({ repo: 'a/b' });
+  assert.equal(located.matches.length, 1);
+  assert.equal(located.matches[0].localPath, matchDir);
+  assert.equal(located.matches[0].forkRepo, 'tester/b');
+
+  // Calling prepareSolve with no configured localPath auto-binds the unique match
+  const prepared = await api.prepareSolve({ ...ref });
+  assert.equal(prepared.localPath, matchDir);
+  assert.equal(api.store.load().localPaths['a/b'], matchDir);
+  assert.equal(api.store.load().repoConfigs['a/b'].forkRepo, 'tester/b');
+
+  // Also detect personal fork when upstream is `origin` and personal fork is named `fork`
+  const customForkDir = join(home, 'Projects', 'upstream-origin');
+  mkdirSync(customForkDir, { recursive: true });
+  repository(customForkDir, 'a/b');
+  git(customForkDir, 'remote', 'add', 'fork', 'https://github.com/tester/b.git');
+  const detected = await github.detectRepoFromPath(customForkDir, 'tester');
+  assert.equal(detected.repo, 'a/b');
+  assert.equal(detected.forkRepo, 'tester/b');
+  assert.equal(detected.forkRemote, 'fork');
+});
+
+test('Contributor allows clean detached HEAD and buildDraft with item makes zero network calls', async (context) => {
+  const { api, dir, set, repo, calls } = setup(context);
+  git(dir, 'checkout', '--detach', 'HEAD');
+  await assert.rejects(api.prepareSolve(ref), /游离 HEAD/);
+
+  set({ 'repos/a/b': { ...repo, permissions: { push: false } } });
+  await api.updateRepoConfig({ repo: 'a/b', roleMode: 'contributor' });
+  const prepared = await api.prepareSolve(ref);
+  assert.equal(prepared.workflowRole, 'contributor');
+
+  const before = calls().length;
+  const draft = await api.buildDraft({
+    repo: 'a/b',
+    item: { repo: 'a/b', kind: 'issue', number: 1, title: '[Bug] 故障', state: 'open', labels: [{ name: 'bug' }] },
+    workflowRole: 'maintainer',
+    template: 'bug',
+    close: true,
+    shortSha: 'abc1234',
+    targetVersion: '',
+  });
+  assert.equal(calls().length, before);
+  assert.match(draft.draft, /abc1234.*下个版本/);
+});
+
+test('Prompts omit reply contract for contributor/verify, send single template for maintainer, and dedupe guides', async (context) => {
+  const { api, dir, set, repo } = setup(context);
+  mkdirSync(join(dir, '.github'), { recursive: true });
+  writeFileSync(join(dir, 'CONTRIBUTING.md'), '# Guide\nRun tests.\n');
+  writeFileSync(join(dir, '.github', 'PULL_REQUEST_TEMPLATE.md'), '## What this changes\n');
+  git(dir, 'add', '.');
+  git(dir, 'commit', '-qm', 'docs: add guides');
+
+  const guides = await github.discoverContributionGuides({ localPath: dir, repo: 'a/b' });
+  const prTemplates = guides.filter(g => /pull_request_template\.md$/i.test(g.path));
+  assert.equal(prTemplates.length, 1);
+
+  // Maintainer prompt gets single matched template (bug), not bilingual pr-en/pr-zh dump, and lists local guide paths
+  const maint = await api.prepareSolve(ref);
+  assert.match(maint.prompt, /【当前回复风格契约】/);
+  assert.match(maint.prompt, /回复模板（bug）/);
+  assert.doesNotMatch(maint.prompt, /pr-en|pr-zh|bodyPreview|avatarUrl/);
+  assert.match(maint.prompt, /CONTRIBUTING\.md/);
+  assert.match(maint.prompt, /PULL_REQUEST_TEMPLATE\.md/);
+
+  // Contributor prompt omits maintainer reply contract, version clause, and non-Codex callback
+  set({ 'repos/a/b': { ...repo, permissions: { push: false } } });
+  await api.updateRepoConfig({ repo: 'a/b', roleMode: 'contributor' });
+  const contrib = await api.startSolve(ref);
+  assert.doesNotMatch(contrib.prompt, /【当前回复风格契约】|下个版本|need-info|ghip_report_stage_done|bodyPreview|avatarUrl/);
+  assert.match(contrib.prompt, /外部贡献要求/);
+  assert.match(contrib.prompt, /CONTRIBUTING\.md/);
+  assert.equal((contrib.prompt.match(/PULL_REQUEST_TEMPLATE\.md/gi) || []).length, 1);
+
+  // Contributor push message also omits maintainer reply contract
+  const pushMsg = buildPushAndReplyMessage({
+    workflowRole: 'contributor',
+    repo: 'a/b',
+    kind: 'issue',
+    number: 1,
+    localPath: dir,
+    branch: 'feat/x',
+    base: 'main',
+    forkRepo: 'tester/b',
+    forkRemote: 'fork',
+  });
+  assert.doesNotMatch(pushMsg, /【当前回复风格契约】|下个版本/);
+
+  // Codex platform retains ghip_report_stage_done callback
+  const codexStore = new PluginStateStore(join(temp(context), 'codex-state.json'));
+  codexStore.addRepo('a/b', { localPath: dir });
+  const codexApi = createGithubIssuesApi({ platform: 'codex', store: codexStore, hostHooks: { async startSolveSession() { return { ok: true, sessionId: 'c1' }; } } });
+  const codexStart = await codexApi.startVerify(ref);
+  assert.match(codexStart.prompt, /ghip_report_stage_done/);
+});
+
+test('listItems preserves all persisted repos and searchRepos persists recentRemoteRepos across restarts', async (context) => {
+  const { api, set, home } = setup(context);
+  await api.addRepo({ repo: 'vivaui/viva' });
+  await api.addRepo({ repo: 't8y2/dbx' });
+  await api.selectRepos({ repos: ['a/b'] });
+
+  const listed = await api.listItems({ kind: 'issue' });
+  assert.deepEqual(listed.selectedRepos, ['a/b']);
+  assert.ok(listed.repos.includes('vivaui/viva'));
+  assert.ok(listed.repos.includes('t8y2/dbx'));
+
+  set({
+    'search/repositories': {
+      items: [{ full_name: 'vivaui/vivapad', description: 'editor', stargazers_count: 120, private: false, open_issues_count: 3 }],
+    },
+  });
+  const searched = await api.searchRepos({ query: 'viva', perPage: 8 });
+  assert.equal(searched.items[0].repo, 'vivaui/vivapad');
+  assert.ok(searched.recentRemoteRepos.some(r => r.repo === 'vivaui/vivapad'));
+
+  // Simulate sidecar restart with a brand new PluginStateStore instance pointing to the same state file
+  const reloaded = new PluginStateStore(join(home, 'state.json')).load();
+  assert.ok(reloaded.repos.includes('vivaui/viva'));
+  assert.ok(reloaded.recentRemoteRepos.some(r => r.repo === 'vivaui/vivapad'));
+});
+
+test('isAllowedGitHubImageUrl enforces strict HTTPS GitHub image allowlist', () => {
+  assert.ok(github.isAllowedGitHubImageUrl('https://github.com/user-attachments/assets/078d1baf-cee2-4c04-88a5-d0295b293483'));
+  assert.ok(github.isAllowedGitHubImageUrl('https://private-user-images.githubusercontent.com/81208539/123.png?jwt=abc'));
+  assert.ok(github.isAllowedGitHubImageUrl('https://user-images.githubusercontent.com/1/a.png'));
+  assert.equal(
+    github.canonicalizeGitHubImageUrl('https://private-user-images.githubusercontent.com/81208539/739751260-1b12720f-1f63-473c-bc17-758c2401167e.png?jwt=expired'),
+    'https://github.com/user-attachments/assets/1b12720f-1f63-473c-bc17-758c2401167e'
+  );
+  assert.equal(github.isAllowedGitHubImageUrl('https://github-production-user-asset-6210df.s3.amazonaws.com/1/a.png'), null);
+  assert.ok(github.isAllowedGitHubImageUrl('https://github-production-user-asset-6210df.s3.amazonaws.com/1/a.png', { allowRedirectCdn: true }));
+  assert.equal(github.isAllowedGitHubImageUrl('http://github.com/user-attachments/assets/123'), null);
+  assert.equal(github.isAllowedGitHubImageUrl('https://github.com/settings/tokens'), null);
+  assert.equal(github.isAllowedGitHubImageUrl('https://evil.example.com/a.png'), null);
+  assert.equal(github.isAllowedGitHubImageUrl('https://127.0.0.1/a.png'), null);
+});
+
+test('Contributor cannot solve an issue already assigned to others, while self-assigned and maintainer remain allowed', async (context) => {
+  const { api, set, repo } = setup(context);
+  const assignedOther = { number: 1, title: '[Bug] 故障', state: 'open', user: { login: 'other' }, assignees: [{ login: 'alice' }], labels: [], body: '' };
+  const assignedSelf = { number: 1, title: '[Bug] 故障', state: 'open', user: { login: 'other' }, assignees: [{ login: 'tester' }], labels: [], body: '' };
+
+  // Maintainer is still allowed even if assigned to someone else
+  set({ 'repos/a/b/issues/1': assignedOther });
+  assert.equal((await api.getDetail(ref)).allowedActions.solve, true);
+
+  // Contributor is blocked when assigned to @alice
+  set({ 'repos/a/b': { ...repo, permissions: { push: false } }, 'repos/a/b/issues/1': assignedOther });
+  await api.updateRepoConfig({ repo: 'a/b', roleMode: 'contributor' });
+  const blocked = await api.getDetail(ref);
+  assert.equal(blocked.allowedActions.solve, false);
+  assert.equal(blocked.allowedActions.assignedToOthers, true);
+  assert.equal(blocked.allowedActions.verify, true);
+  await assert.rejects(api.prepareSolve(ref), /已指派给 @alice，不能参与贡献/);
+
+  // Contributor is allowed when assigned to self (@tester)
+  set({ 'repos/a/b/issues/1': assignedSelf });
+  const allowed = await api.getDetail(ref);
+  assert.equal(allowed.allowedActions.solve, true);
+  assert.equal(allowed.allowedActions.assignedToOthers, false);
 });

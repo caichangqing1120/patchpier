@@ -1,13 +1,15 @@
 {
-  "name": "github-issues-plugin",
+  "name": "patchpier",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Cross-host GitHub Issue & PR workflow plugin for Antigravity and DeepSeek Harness (dsh) with one-click solve sessions and Motty-style push & reply.",
+  "description": "PatchPier: From issue to shipped. GitHub Issues and PRs for Antigravity, DeepSeek Harness and Codex Desktop.",
   "scripts": {
     "build:dsh": "node scripts/build-dsh.mjs",
+    "build:codex": "node scripts/build-codex.mjs",
+    "build": "npm run build:dsh && npm run build:codex",
     "test": "node --test tests/*.test.mjs",
-    "verify": "npm run build:dsh && npm test"
+    "verify": "npm run build && npm test"
   },
   "engines": {
     "node": ">=20.0.0"

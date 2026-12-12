@@ -1,927 +1,1359 @@
-(function () {
-  const apiFetch = (path, payload = {}) => {
-    const fn = window.sidecar?.fetch || fetch;
-    return fn(path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }).then(async (res) => {
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || data?.error) {
-        throw new Error(data?.error || `HTTP ${res.status}`);
+(() => {
+  // packages/agy-plugin/sidecars/github_issues/web/panel.mjs
+  function fuzzyScoreRepo(repo, rawQuery) {
+    const query = String(rawQuery || "").trim().toLowerCase();
+    if (!query) return 1;
+    const full = String(repo || "").toLowerCase();
+    const name = full.split("/")[1] || full;
+    const tokens = query.split(/\s+/).filter(Boolean);
+    let total = 0;
+    function scoreToken(target, token) {
+      if (!token) return 0;
+      if (target === token) return 120;
+      if (target.startsWith(token)) return 100 - Math.min(20, target.length - token.length);
+      const subIdx = target.indexOf(token);
+      if (subIdx >= 0) {
+        const boundary = subIdx === 0 || /[-_/.]/.test(target[subIdx - 1]);
+        return (boundary ? 85 : 68) - Math.min(20, subIdx);
       }
-      return data;
-    });
-  };
-
-  const itemKey = (repo, num) => `${repo}#${Number(num)}`;
-
-  const state = {
-    repos: [],
-    accountRepos: [],
-    selectedRepos: [],
-    pickerFilter: '',
-    localPaths: {},
-    targetVersions: {},
-    kind: 'issue',
-    filter: 'open',
-    search: '',
-    viewer: '',
-    items: [],
-    tasks: {},
-    gitInfo: {},
-    loading: false,
-    busyKeys: new Set(),
-    workspacePaths: [],
-    projectId: '',
-    modalItem: null,
-    modalTemplate: 'bug',
-    pickerOpen: false,
-  };
-
-  const els = {
-    btnRefresh: document.getElementById('btn-refresh'),
-    btnAddRepo: document.getElementById('btn-add-repo'),
-    btnRepoConfig: document.getElementById('btn-repo-config'),
-    btnRemoveRepo: document.getElementById('btn-remove-repo'),
-    repoPicker: document.getElementById('repo-picker'),
-    repoPickerBtn: document.getElementById('repo-picker-btn'),
-    repoPickerLabel: document.getElementById('repo-picker-label'),
-    repoPickerMenu: document.getElementById('repo-picker-menu'),
-    repoPickerList: document.getElementById('repo-picker-list'),
-    repoPickerSearch: document.getElementById('repo-picker-search'),
-    btnRefreshRepos: document.getElementById('btn-refresh-repos'),
-    btnSelectOpenRepos: document.getElementById('btn-select-open-repos'),
-    btnSelectAllRepos: document.getElementById('btn-select-all-repos'),
-    btnClearRepos: document.getElementById('btn-clear-repos'),
-    searchInput: document.getElementById('search-input'),
-    banner: document.getElementById('banner'),
-    bannerText: document.getElementById('banner-text'),
-    bannerClose: document.getElementById('banner-close'),
-    addRepoPanel: document.getElementById('add-repo-panel'),
-    inputRepo: document.getElementById('input-repo'),
-    inputLocalPath: document.getElementById('input-local-path'),
-    btnCancelAdd: document.getElementById('btn-cancel-add'),
-    btnConfirmAdd: document.getElementById('btn-confirm-add'),
-    configPanel: document.getElementById('config-panel'),
-    cfgRepoSelect: document.getElementById('cfg-repo-select'),
-    cfgLocalPath: document.getElementById('cfg-local-path'),
-    cfgTargetVersion: document.getElementById('cfg-target-version'),
-    btnCancelCfg: document.getElementById('btn-cancel-cfg'),
-    btnSaveCfg: document.getElementById('btn-save-cfg'),
-    list: document.getElementById('list'),
-    replyModal: document.getElementById('reply-modal'),
-    replyModalTitle: document.getElementById('reply-modal-title'),
-    replyModalSub: document.getElementById('reply-modal-sub'),
-    verifyNotice: document.getElementById('verify-notice'),
-    detailPreview: document.getElementById('detail-preview'),
-    tplPills: document.getElementById('tpl-pills'),
-    replySha: document.getElementById('reply-sha'),
-    replyVer: document.getElementById('reply-ver'),
-    btnRegenDraft: document.getElementById('btn-regen-draft'),
-    replyBody: document.getElementById('reply-body'),
-    chkClose: document.getElementById('chk-close'),
-    chkCloseLabel: document.getElementById('chk-close-label'),
-    chkMergeWrap: document.getElementById('chk-merge-wrap'),
-    chkMerge: document.getElementById('chk-merge'),
-    btnCloseModal: document.getElementById('btn-close-modal'),
-    btnModalCancel: document.getElementById('btn-modal-cancel'),
-    btnModalVerify: document.getElementById('btn-modal-verify'),
-    btnModalSendSession: document.getElementById('btn-modal-send-session'),
-    btnModalSubmit: document.getElementById('btn-modal-submit'),
-  };
-
-  function showBanner(text, type = 'info') {
-    els.bannerText.textContent = text;
-    els.banner.className = `ghip-banner ${type === 'error' ? 'error' : type === 'success' ? 'success' : ''}`;
-  }
-
-  function hideBanner() {
-    els.banner.classList.add('hidden');
-  }
-
-  function escapeHtml(s) {
-    return String(s || '')
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
-
-  function formatDateZh(iso) {
-    if (!iso) return '';
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '';
-    const diffMin = Math.floor((Date.now() - d.getTime()) / 60000);
-    if (diffMin < 1) return '刚刚';
-    if (diffMin < 60) return `${diffMin}分钟前`;
-    const diffHr = Math.floor(diffMin / 60);
-    if (diffHr < 24) return `${diffHr}小时前`;
-    return `${d.getMonth() + 1}月${d.getDate()}日`;
-  }
-
-  function stateLabel(item) {
-    if (item.merged) return '已合并';
-    if (item.state === 'closed') return '已关闭';
-    if (item.draft) return '草稿';
-    return '开启';
-  }
-
-  async function resolveHostProjectId() {
-    const convId = window.sidecar?.conversationId;
-    if (!convId || !window.sidecar?.agent?.getConversationMetadata) return '';
-    try {
-      const data = await window.sidecar.agent.getConversationMetadata(convId);
-      const meta =
-        data?.response?.conversationMetadata?.metadata ||
-        data?.response?.conversation_metadata?.metadata;
-      return meta?.projectId || meta?.project_id || '';
-    } catch {
-      return '';
-    }
-  }
-
-  function allAvailableRepos() {
-    const map = new Map();
-    for (const a of state.accountRepos || []) {
-      map.set(a.repo, { ...a, source: 'account' });
-    }
-    const ordered = [];
-    const seen = new Set();
-    for (const r of state.repos || []) {
-      if (!seen.has(r)) {
-        seen.add(r);
-        const acc = map.get(r);
-        ordered.push(acc ? { ...acc, custom: true } : { repo: r, private: false, openIssuesCount: null, custom: true, source: 'custom' });
+      let ti = 0;
+      let score = 0;
+      let streak = 0;
+      for (let i = 0; i < target.length && ti < token.length; i++) {
+        if (target[i] === token[ti]) {
+          const boundary = i === 0 || /[-_/.]/.test(target[i - 1]);
+          score += boundary ? 14 : 6;
+          if (streak > 0) score += 4;
+          streak++;
+          ti++;
+        } else {
+          streak = 0;
+        }
       }
+      if (ti < token.length) return 0;
+      return Math.max(10, score - Math.min(15, target.length - token.length));
     }
-    for (const a of state.accountRepos || []) {
-      if (!seen.has(a.repo)) {
-        seen.add(a.repo);
-        ordered.push({ ...a, custom: false, source: 'account' });
+    for (const token of tokens) {
+      const sName = token.includes("/") ? 0 : scoreToken(name, token) * 1.25;
+      const sFull = scoreToken(full, token);
+      const best = Math.max(sName, sFull);
+      if (best <= 0) return 0;
+      total += best;
+    }
+    return total;
+  }
+  function draftStore() {
+    const drafts = /* @__PURE__ */ new Map();
+    return {
+      open(viewer, { repo, kind, number }) {
+        const key = JSON.stringify([viewer, repo, kind, number]);
+        if (!drafts.has(key)) {
+          let revision = 0;
+          drafts.set(key, {
+            body: "",
+            edited: false,
+            edit(body) {
+              revision++;
+              this.body = body;
+              this.edited = true;
+            },
+            request() {
+              const ticket = ++revision;
+              return (body) => {
+                if (revision !== ticket) return false;
+                this.body = body;
+                this.edited = false;
+                return true;
+              };
+            }
+          });
+        }
+        return drafts.get(key);
       }
-    }
-    return ordered;
-  }
-
-  function pickerSummaryText() {
-    const all = allAvailableRepos();
-    if (all.length === 0) return '点击 + 添加仓库';
-    if (state.selectedRepos.length === 0) return '请选择仓库';
-    if (state.selectedRepos.length === 1) return state.selectedRepos[0];
-    if (state.selectedRepos.length === all.length) {
-      return `全部仓库 (${all.length})`;
-    }
-    return `已选 ${state.selectedRepos.length} 个仓库`;
-  }
-
-  function setPickerOpen(open) {
-    state.pickerOpen = Boolean(open);
-    els.repoPickerMenu.classList.toggle('hidden', !state.pickerOpen);
-    els.repoPickerBtn.setAttribute('aria-expanded', state.pickerOpen ? 'true' : 'false');
-    if (state.pickerOpen) {
-      els.repoPickerSearch.focus();
-    }
-  }
-
-  function renderRepos() {
-    const all = allAvailableRepos();
-    els.repoPickerLabel.textContent = pickerSummaryText();
-    els.btnRemoveRepo.disabled = state.selectedRepos.length === 0;
-    els.btnRemoveRepo.title = state.selectedRepos.length > 1
-      ? `取消/移除当前选中的 ${state.selectedRepos.length} 个仓库`
-      : '移除当前仓库';
-
-    if (all.length === 0) {
-      els.repoPickerList.innerHTML = `<div class="ghip-empty" style="padding:14px 8px">未读取到仓库，请确认 gh auth status 或点 + 手动添加</div>`;
-      return;
-    }
-
-    const q = state.pickerFilter.trim().toLowerCase();
-    const filtered = q ? all.filter((item) => item.repo.toLowerCase().includes(q)) : all;
-    if (filtered.length === 0) {
-      els.repoPickerList.innerHTML = `<div class="ghip-empty" style="padding:14px 8px">未匹配到“${escapeHtml(state.pickerFilter)}”</div>`;
-      return;
-    }
-
-    const selectedSet = new Set(state.selectedRepos);
-    const customList = filtered.filter((x) => x.source === 'custom');
-    const accountList = filtered.filter((x) => x.source === 'account');
-
-    const renderRow = (entry) => {
-      const r = entry.repo;
-      const checked = selectedSet.has(r) ? 'checked' : '';
-      const lockHtml = entry.private ? `<span class="ghip-picker-lock" title="私有仓库">🔒</span>` : '';
-      const countHtml = entry.openIssuesCount > 0
-        ? `<span class="ghip-picker-count" title="${entry.openIssuesCount} 个未关闭 Issue/PR">${entry.openIssuesCount}</span>`
-        : '';
-      const delHtml = entry.source === 'custom'
-        ? `<button class="ghip-picker-del" type="button" data-repo-del="${escapeHtml(r)}" title="移除 ${escapeHtml(r)}">×</button>`
-        : '';
-      return `
-        <div class="ghip-picker-row">
-          <label class="ghip-picker-check">
-            <input type="checkbox" data-repo-toggle="${escapeHtml(r)}" ${checked} />
-            <span class="ghip-picker-name" title="${escapeHtml(r)}">${escapeHtml(r)}</span>
-          </label>
-          <span class="ghip-picker-meta">${lockHtml}${countHtml}${delHtml}</span>
-        </div>
-      `;
     };
-
-    const blocks = [];
-    if (customList.length > 0) {
-      blocks.push(`<div class="ghip-picker-section">外部 / 手动添加 (${customList.length})</div>`);
-      blocks.push(...customList.map(renderRow));
-    }
-    if (accountList.length > 0) {
-      blocks.push(`<div class="ghip-picker-section">我的 GitHub 仓库 (${accountList.length})</div>`);
-      blocks.push(...accountList.map(renderRow));
-    }
-    els.repoPickerList.innerHTML = blocks.join('');
   }
-
-  function syncConfigFields(repo) {
-    els.cfgLocalPath.value = state.localPaths[repo] || '';
-    els.cfgTargetVersion.value = state.targetVersions[repo] || '';
+  function el(tag, className, ...children) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    node.append(...children.filter((c) => c !== void 0 && c !== null && c !== false));
+    return node;
   }
-
-  function renderConfigRepoOptions() {
-    els.cfgRepoSelect.innerHTML = '';
-    const all = allAvailableRepos().map((x) => x.repo);
-    for (const r of all) {
-      const opt = document.createElement('option');
-      opt.value = r;
-      opt.textContent = r;
-      if (r === (state.selectedRepos[0] || all[0])) opt.selected = true;
-      els.cfgRepoSelect.appendChild(opt);
-    }
-    if (els.cfgRepoSelect.value) {
-      syncConfigFields(els.cfgRepoSelect.value);
-    }
+  function appendNodes(parent, ...children) {
+    parent.append(...children.filter((c) => c !== void 0 && c !== null && c !== false));
   }
-
-  function renderStatusBadge(task, item) {
-    if (!task || task.status === 'idle') {
-      if (item.state === 'closed' || item.merged) {
-        return `<span class="ghip-badge closed">${item.merged ? '已合并' : '已关闭'}</span>`;
-      }
-      return `<span class="ghip-badge">未开始</span>`;
-    }
-    if (task.status === 'running') {
-      return `<span class="ghip-badge running"><span class="ghip-pulse"></span>处理中…</span>`;
-    }
-    if (task.status === 'pushing') {
-      return `<span class="ghip-badge pushing"><span class="ghip-pulse"></span>推送回复中…</span>`;
-    }
-    if (task.status === 'review') {
-      return `<span class="ghip-badge review">待审阅</span>`;
-    }
-    if (task.status === 'closed') {
-      return `<span class="ghip-badge closed">已回复关闭</span>`;
-    }
-    return `<span class="ghip-badge">未开始</span>`;
+  function replaceNodes(parent, ...children) {
+    parent.replaceChildren(...children.filter((c) => c !== void 0 && c !== null && c !== false));
   }
-
-  function renderActions(item, task) {
-    const key = itemKey(item.repo, item.number);
-    const busy = state.busyKeys.has(key);
-    const dis = busy ? 'disabled' : '';
-    const status = task?.status || 'idle';
-    const dataAttrs = `data-repo="${escapeHtml(item.repo)}" data-num="${item.number}"`;
-
-    if (status === 'running') {
-      return `
-        <button class="ghip-btn secondary" data-act="open-session" ${dataAttrs} ${dis}>打开会话</button>
-        <button class="ghip-btn ghost" data-act="cancel" ${dataAttrs} ${dis}>取消处理</button>
-      `;
-    }
-    if (status === 'pushing') {
-      return `
-        <button class="ghip-btn secondary" data-act="open-session" ${dataAttrs} ${dis}>打开会话</button>
-        <button class="ghip-btn ghost" data-act="direct-reply" ${dataAttrs} ${dis}>手动回复</button>
-      `;
-    }
-    if (status === 'review') {
-      return `
-        <button class="ghip-btn secondary" data-act="open-session" ${dataAttrs} ${dis}>打开会话</button>
-        <button class="ghip-btn primary" data-act="push-reply" ${dataAttrs} ${dis}>推送并回复</button>
-        <button class="ghip-btn secondary" data-act="continue" ${dataAttrs} ${dis}>继续</button>
-        <button class="ghip-btn ghost" data-act="cancel" ${dataAttrs} ${dis}>取消处理</button>
-      `;
-    }
-    if (status === 'closed' || item.state === 'closed' || item.merged) {
-      const openBtn = task?.sessionId
-        ? `<button class="ghip-btn secondary" data-act="open-session" ${dataAttrs} ${dis}>打开会话</button>`
-        : '';
-      const reopenBtn = !item.merged
-        ? `<button class="ghip-btn ghost" data-act="reopen" ${dataAttrs} ${dis}>重新打开</button>`
-        : '';
-      return `${openBtn}${reopenBtn}`;
-    }
-
-    return `
-      <button class="ghip-btn ghost" data-act="direct-reply" ${dataAttrs} title="预览并直接按 Motty 风格回复" ${dis}>直接回复</button>
-      <button class="ghip-btn primary" data-act="solve" ${dataAttrs} ${dis}>${busy ? '创建中…' : '解决'}</button>
-    `;
-  }
-
-  function renderList() {
-    if (allAvailableRepos().length === 0) {
-      els.list.innerHTML = `<div class="ghip-empty">尚未添加仓库。点击右上角 <strong>+</strong> 输入 <code>owner/repo</code>（例如 <code>t8y2/motty</code>）。</div>`;
-      return;
-    }
-    if (state.selectedRepos.length === 0) {
-      els.list.innerHTML = `<div class="ghip-empty">请点击上方仓库下拉框勾选至少一个仓库。</div>`;
-      return;
-    }
-    if (state.loading && state.items.length === 0) {
-      const targetLabel = state.selectedRepos.length === 1 ? state.selectedRepos[0] : `${state.selectedRepos.length} 个仓库`;
-      els.list.innerHTML = `<div class="ghip-empty">正在加载 ${escapeHtml(targetLabel)} 的 ${state.kind === 'pr' ? 'PR' : 'Issue'}…</div>`;
-      return;
-    }
-    if (state.items.length === 0) {
-      els.list.innerHTML = `<div class="ghip-empty">当前筛选条件下没有 ${state.kind === 'pr' ? 'PR' : 'Issue'}。</div>`;
-      return;
-    }
-
-    const showRepoChip = state.selectedRepos.length > 1;
-    els.list.innerHTML = state.items
-      .map((item) => {
-        const key = itemKey(item.repo, item.number);
-        const task = state.tasks[key];
-        const labelsHtml = (item.labels || [])
-          .map((l) => `<span class="ghip-label-pill"><span class="ghip-label-dot" style="background:#${escapeHtml(l.color)}"></span>${escapeHtml(l.name)}</span>`)
-          .join('');
-        const firstAssignee = item.assignees?.[0];
-        const assigneeHtml = firstAssignee
-          ? `<span class="ghip-assignee">${firstAssignee.avatarUrl ? `<img class="ghip-avatar" src="${escapeHtml(firstAssignee.avatarUrl)}" alt="" />` : ''}指派给 @${escapeHtml(firstAssignee.login)}</span>`
-          : '';
-        const branchInfo = item.kind === 'pr' && item.headRef ? ` · ${escapeHtml(item.headRef)} → ${escapeHtml(item.baseRef)}` : '';
-        const repoChip = showRepoChip ? `<span class="ghip-repo-chip">${escapeHtml(item.repo)}</span>` : '';
-
-        return `
-          <article class="ghip-card" data-key="${escapeHtml(key)}">
-            <div class="ghip-card-title-row">
-              <a class="ghip-card-title" data-act="open-detail" data-repo="${escapeHtml(item.repo)}" data-num="${item.number}" title="点击查看详情或直接按 Motty 风格回复">
-                ${repoChip}<span class="ghip-card-num">#${item.number}</span>${escapeHtml(item.title)}
-              </a>
-            </div>
-            <div class="ghip-meta-line">
-              <span>${stateLabel(item)} · @${escapeHtml(item.author?.login || 'unknown')} · ${formatDateZh(item.createdAt)}${branchInfo}</span>
-              ${labelsHtml}
-            </div>
-            <div class="ghip-card-footer">
-              <div class="ghip-status-group">
-                ${renderStatusBadge(task, item)}
-                ${assigneeHtml}
-              </div>
-              <div class="ghip-actions">
-                ${renderActions(item, task)}
-              </div>
-            </div>
-          </article>
-        `;
-      })
-      .join('');
-  }
-
-  async function loadItems(silent = false) {
-    if (state.selectedRepos.length === 0) {
-      state.items = [];
-      state.tasks = {};
-      renderList();
-      return;
-    }
-    if (!silent) {
-      state.loading = true;
-      els.btnRefresh.classList.add('spinning');
-      renderList();
-    }
+  function safeHttpsUrl(raw) {
     try {
-      const data = await apiFetch('/api/items', {
-        repos: state.selectedRepos,
-        kind: state.kind,
-        filter: state.filter,
-        search: state.search,
+      const u = new URL(String(raw || "").trim());
+      if (u.protocol !== "https:" && u.protocol !== "http:") return "";
+      if (u.hostname.toLowerCase() === "private-user-images.githubusercontent.com") {
+        const m = u.pathname.match(/^\/\d+\/\d+-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.[a-z0-9]+)?$/i);
+        if (m) return `https://github.com/user-attachments/assets/${m[1]}`;
+      }
+      return u.toString();
+    } catch {
+      return "";
+    }
+  }
+  function extractHtmlImgAttrs(tag) {
+    const srcMatch = tag.match(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/i);
+    const altMatch = tag.match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+    const src = safeHttpsUrl(srcMatch?.[1] || srcMatch?.[2] || srcMatch?.[3] || "");
+    const alt = altMatch?.[1] || altMatch?.[2] || "\u56FE\u7247";
+    return src ? { src, alt } : null;
+  }
+  function svgIcon(paths, size = 14) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "2");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    for (const [kind, attrs] of paths) {
+      const child = document.createElementNS(ns, kind);
+      for (const [k, v] of Object.entries(attrs)) child.setAttribute(k, String(v));
+      svg.append(child);
+    }
+    return svg;
+  }
+  var ICONS = {
+    refresh: () => svgIcon([
+      ["path", { d: "M21 12a9 9 0 1 1-2.64-6.36" }],
+      ["polyline", { points: "21 3 21 9 15 9" }]
+    ]),
+    settings: () => svgIcon([
+      ["circle", { cx: 12, cy: 12, r: 3 }],
+      ["path", { d: "M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" }]
+    ]),
+    dock: () => svgIcon([
+      ["rect", { x: 3, y: 4, width: 18, height: 16, rx: 2 }],
+      ["line", { x1: 15, y1: 4, x2: 15, y2: 20 }]
+    ]),
+    close: () => svgIcon([
+      ["line", { x1: 18, y1: 6, x2: 6, y2: 18 }],
+      ["line", { x1: 6, y1: 6, x2: 18, y2: 18 }]
+    ]),
+    chevron: () => svgIcon([["polyline", { points: "6 9 12 15 18 9" }]], 12),
+    search: () => svgIcon([
+      ["circle", { cx: 11, cy: 11, r: 7 }],
+      ["line", { x1: 21, y1: 21, x2: 16.65, y2: 16.65 }]
+    ], 13),
+    brand: () => svgIcon([
+      ["circle", { cx: 12, cy: 5, r: 2.5 }],
+      ["line", { x1: 12, y1: 7.5, x2: 12, y2: 20 }],
+      ["path", { d: "M6 13a6 6 0 0 0 12 0" }],
+      ["line", { x1: 9, y1: 11, x2: 15, y2: 11 }]
+    ], 15)
+  };
+  var field = (labelText, control) => el("div", "pp-field", el("label", "pp-label", labelText), control);
+  var input = (value = "", placeholder = "", cls = "pp-input") => Object.assign(el("input", cls), { value: value || "", placeholder });
+  function select(options, value, cls = "pp-select") {
+    const control = el("select", cls);
+    for (const [id, name] of options) control.add(new Option(name, id));
+    if (value !== void 0) control.value = value;
+    return control;
+  }
+  var TEMPLATES = [
+    ["bug", "Bug \u4FEE\u590D"],
+    ["feature", "\u529F\u80FD\u5B9E\u73B0"],
+    ["pr-en", "PR(EN)"],
+    ["pr-zh", "PR(ZH)"],
+    ["need-info", "\u8865\u5145\u4FE1\u606F"]
+  ];
+  var STATUS_META = {
+    dispatching: { text: "\u6295\u9012\u4E2D", cls: "running", pulse: true },
+    running: { text: "\u5904\u7406\u4E2D", cls: "running", pulse: true },
+    review: { text: "\u5F85\u5BA1\u9605", cls: "review" },
+    pushing: { text: "\u6536\u5C3E\u4E2D", cls: "running", pulse: true },
+    closed: { text: "\u5DF2\u5173\u95ED", cls: "closed" },
+    pr_submitted: { text: "\u5DF2\u63D0 PR", cls: "green" },
+    failed: { text: "\u5931\u8D25", cls: "error" },
+    cancelled: { text: "\u5DF2\u53D6\u6D88", cls: "muted" },
+    unknown: { text: "\u5F85\u6838\u67E5", cls: "review" }
+  };
+  function safeHexColor(hex) {
+    const clean = String(hex || "").replace(/^#/, "");
+    return /^[0-9a-fA-F]{6}$/.test(clean) ? `#${clean}` : "";
+  }
+  function formatRelTime(iso) {
+    const ts = Date.parse(iso || "");
+    if (!ts) return "";
+    const mins = Math.max(0, Math.floor((Date.now() - ts) / 6e4));
+    if (mins < 1) return "\u521A\u521A";
+    if (mins < 60) return `${mins}m \u524D`;
+    const hrs = Math.floor(mins / 60);
+    if (hrs < 24) return `${hrs}h \u524D`;
+    const days = Math.floor(hrs / 24);
+    if (days < 30) return `${days}d \u524D`;
+    return new Date(ts).toISOString().slice(0, 10);
+  }
+  function mountPanel(root, host) {
+    const drafts = draftStore();
+    const api = host.api;
+    let kind = "issue";
+    let filter = "open";
+    let data = {
+      repos: [],
+      accountRepos: [],
+      selectedRepos: [],
+      localPaths: {},
+      targetVersions: {},
+      repoConfigs: {},
+      replyStyles: [],
+      defaultReplyStyleId: "motty",
+      tasks: {},
+      items: [],
+      errors: [],
+      viewer: "",
+      auth: { ok: false }
+    };
+    let generation = 0;
+    let modalGeneration = 0;
+    let searchTimer;
+    let bannerTimer;
+    let disposed = false;
+    let pickerOpen = false;
+    let settingsOpen = false;
+    const bannerText = el("span", "pp-banner-text");
+    const banner = el("div", "pp-banner hidden", bannerText);
+    const bannerClose = el("button", "pp-icon-btn sm", ICONS.close());
+    bannerClose.type = "button";
+    bannerClose.title = "\u5173\u95ED\u63D0\u793A";
+    bannerClose.onclick = () => banner.classList.add("hidden");
+    banner.append(bannerClose);
+    const list = el("section", "pp-list");
+    const settings = el("section", "pp-drawer hidden");
+    const pickerWrap = el("div", "pp-picker-wrap");
+    const pickerBtnLabel = el("span", "pp-picker-label", "\u9009\u62E9\u4ED3\u5E93");
+    const pickerBtn = el("button", "pp-picker-trigger", pickerBtnLabel, ICONS.chevron());
+    pickerBtn.type = "button";
+    const pickerMenu = el("div", "pp-picker-menu hidden");
+    pickerWrap.append(pickerBtn, pickerMenu);
+    const search = input("", "\u641C\u7D22\u7F16\u53F7\u3001\u6807\u9898\u3001\u4F5C\u8005\u6216\u6807\u7B7E\u2026", "pp-search-input");
+    search.type = "search";
+    const searchWrap = el("div", "pp-search-wrap", ICONS.search(), search);
+    function notify(message, type = "info") {
+      const modalBanner = root.querySelector("dialog[open] .pp-modal-output");
+      if (modalBanner) {
+        modalBanner.textContent = message;
+        modalBanner.dataset.type = type;
+        modalBanner.classList.toggle("hidden", !message);
+        return;
+      }
+      bannerText.textContent = message || "";
+      banner.dataset.type = type;
+      banner.classList.toggle("hidden", !message);
+      clearTimeout(bannerTimer);
+      if (message && type !== "error") {
+        bannerTimer = setTimeout(() => banner.classList.add("hidden"), 4500);
+      }
+    }
+    const fail = (error) => notify(error?.message || String(error || "\u64CD\u4F5C\u5931\u8D25"), "error");
+    function button(label, action, variant = "secondary", { lock = true } = {}) {
+      const cls = variant === true ? "primary" : variant === false ? "secondary" : variant;
+      const node = el("button", `pp-btn ${cls}`);
+      node.type = "button";
+      if (typeof label === "string") node.textContent = label;
+      else node.append(label);
+      node.onclick = async (event) => {
+        event?.stopPropagation?.();
+        if (!lock) {
+          try {
+            await action();
+          } catch (error) {
+            fail(error);
+          }
+          return;
+        }
+        node.disabled = true;
+        try {
+          await action();
+        } catch (error) {
+          fail(error);
+        } finally {
+          node.disabled = false;
+        }
+      };
+      return node;
+    }
+    function iconButton(iconNode, title, action) {
+      const node = el("button", "pp-icon-btn", iconNode);
+      node.type = "button";
+      node.title = title;
+      node.setAttribute("aria-label", title);
+      node.onclick = async () => {
+        node.disabled = true;
+        try {
+          await action(node);
+        } catch (error) {
+          fail(error);
+        } finally {
+          node.disabled = false;
+        }
+      };
+      return node;
+    }
+    function modal(title, subtitle = "") {
+      const dialog = el("dialog", "pp-modal");
+      const closeBtn = iconButton(ICONS.close(), "\u5173\u95ED", () => dialog.close());
+      const headText = el(
+        "div",
+        "pp-modal-title-group",
+        el("div", "pp-modal-title", title),
+        subtitle ? el("div", "pp-modal-sub", subtitle) : null
+      );
+      const out = el("div", "pp-modal-output hidden");
+      const bodyWrap = el("div", "pp-modal-body");
+      dialog.append(el("div", "pp-modal-header", headText, closeBtn), out, bodyWrap);
+      dialog.onclose = () => dialog.remove();
+      dialog.addEventListener("click", (e) => {
+        if (e.target === dialog) dialog.close();
       });
-      state.items = data.items || [];
-      state.tasks = data.tasks || {};
-      state.viewer = data.viewer || state.viewer;
-      state.gitInfo = data.gitInfo || {};
-      if (!silent && Array.isArray(data.errors) && data.errors.length > 0) {
-        const msg = data.errors.map((e) => `${e.repo}: ${e.error}`).join('；');
-        showBanner(`部分仓库拉取失败：${msg}`, 'error');
-      }
-    } catch (err) {
-      if (!silent) showBanner(err.message, 'error');
-    } finally {
-      state.loading = false;
-      els.btnRefresh.classList.remove('spinning');
-      renderList();
+      root.append(dialog);
+      dialog.showModal();
+      return { dialog, body: bodyWrap };
     }
-  }
-
-  async function applySelectedRepos(nextRepos) {
-    state.selectedRepos = nextRepos;
-    renderRepos();
-    await apiFetch('/api/repos/select-multi', { repos: nextRepos }).catch(() => {});
-    await loadItems(false);
-  }
-
-  async function handleSolve(repo, num) {
-    const key = itemKey(repo, num);
-    state.busyKeys.add(key);
-    renderList();
-    try {
-      const res = await apiFetch('/api/solve', {
-        repo,
-        kind: state.kind,
-        number: num,
-        workspacePath: state.localPaths[repo] || state.workspacePaths[0] || '',
-        projectId: state.projectId,
+    function confirmAction(message, accept = "\u786E\u8BA4", reject = "\u53D6\u6D88") {
+      return new Promise((resolve) => {
+        const { dialog, body } = modal("\u786E\u8BA4\u64CD\u4F5C");
+        body.append(
+          el("p", "pp-confirm-text", message),
+          el(
+            "div",
+            "pp-modal-footer",
+            button(reject, () => dialog.close(), "ghost"),
+            button(accept, () => dialog.close("yes"), "primary")
+          )
+        );
+        dialog.addEventListener("close", () => resolve(dialog.returnValue === "yes"));
       });
-      state.tasks[key] = res.task;
-      showBanner(`已创建 ${repo}#${num} 解决会话，Agent 正在处理中…`, 'success');
-      if (res.sessionId && window.sidecar?.ui?.toggleConversation) {
-        window.sidecar.ui.toggleConversation(res.sessionId);
-      }
-    } catch (err) {
-      showBanner(`创建会话失败：${err.message}`, 'error');
-    } finally {
-      state.busyKeys.delete(key);
-      renderList();
     }
-  }
-
-  async function handlePushReply(repo, num) {
-    const key = itemKey(repo, num);
-    state.busyKeys.add(key);
-    renderList();
-    try {
-      const res = await apiFetch('/api/push-reply', {
-        repo,
-        kind: state.kind,
-        number: num,
-        projectId: state.projectId,
+    function styleOptions() {
+      return (data.replyStyles || []).map((style) => [
+        style.id,
+        style.id === data.defaultReplyStyleId && style.name !== "\u9ED8\u8BA4" ? `${style.name}\uFF08\u5168\u5C40\u9ED8\u8BA4\uFF09` : style.name
+      ]);
+    }
+    function manageStyles() {
+      if (!data.replyStyles?.length) {
+        notify("\u6682\u65E0\u53EF\u7528\u7684\u98CE\u683C\u9884\u8BBE\uFF0C\u8BF7\u5148\u5237\u65B0", "error");
+        return;
+      }
+      const { dialog, body } = modal("\u56DE\u590D\u98CE\u683C\u7BA1\u7406", "\u5185\u7F6E\u9884\u8BBE\u53EA\u8BFB\uFF0C\u53EF\u590D\u5236\u4E3A\u591A\u5957\u81EA\u5B9A\u4E49\u9884\u8BBE\u5E76\u6309\u4ED3\u5E93\u7ED1\u5B9A");
+      const area = el("div", "pp-style-editor");
+      body.append(area);
+      function show(id, copy2 = false) {
+        const preset = data.replyStyles.find((s) => s.id === id) || data.replyStyles[0];
+        if (!preset) return;
+        const choices = select(styleOptions(), preset.id);
+        choices.onchange = () => show(choices.value);
+        const locked = preset.builtin && !copy2;
+        const name = input(preset.name + (copy2 ? " \u526F\u672C" : ""), "\u9884\u8BBE\u540D\u79F0");
+        const description = input(preset.description, "\u4E00\u53E5\u8BDD\u63CF\u8FF0\uFF08\u53EF\u9009\uFF09");
+        const text = el("textarea", "pp-textarea");
+        text.rows = 8;
+        name.readOnly = description.readOnly = text.readOnly = locked;
+        const values = { guide: preset.guide || "", ...preset.templates || {} };
+        const pills = el("div", "pp-pills");
+        let active = "guide";
+        text.value = values.guide;
+        text.oninput = () => {
+          values[active] = text.value;
+        };
+        for (const [k, label] of [["guide", "Agent \u89C4\u8303"], ...TEMPLATES]) {
+          const pill = button(label, () => {
+            active = k;
+            for (const c of pills.children) c.classList.remove("active");
+            pill.classList.add("active");
+            text.value = values[k] || "";
+          }, "pill");
+          if (k === active) pill.classList.add("active");
+          pills.append(pill);
+        }
+        const hint = el(
+          "div",
+          "pp-var-hint",
+          "\u53EF\u7528\u53D8\u91CF\uFF1A{{sha}}  {{version}}  {{version_clause}}  {{number}}  {{repo}}  {{title}}  {{root_cause}}  {{fix_summary}}  {{implementation}}"
+        );
+        const update = async (path, args) => {
+          const response = await api("/styles/" + path, args);
+          Object.assign(data, response);
+          show(response.style?.id || data.defaultReplyStyleId);
+          renderSettings();
+          notify("\u98CE\u683C\u9884\u8BBE\u5DF2\u66F4\u65B0", "success");
+        };
+        const footer = el("div", "pp-modal-footer");
+        footer.append(button("\u590D\u5236\u4E3A\u81EA\u5B9A\u4E49", () => show(preset.id, true), "ghost"));
+        if (!copy2) footer.append(button("\u8BBE\u4E3A\u5168\u5C40\u9ED8\u8BA4", () => update("default", { id: preset.id }), "secondary"));
+        if (!locked && !copy2) {
+          footer.append(button("\u5220\u9664", async () => {
+            if (await confirmAction(`\u5220\u9664\u81EA\u5B9A\u4E49\u9884\u8BBE\u300C${preset.name}\u300D\u5E76\u6E05\u7A7A\u5F15\u7528\u5B83\u7684\u4ED3\u5E93\u914D\u7F6E\uFF1F`, "\u5220\u9664", "\u53D6\u6D88")) {
+              await update("delete", { id: preset.id });
+            }
+          }, "danger"));
+        }
+        if (!locked) {
+          footer.append(button("\u4FDD\u5B58\u9884\u8BBE", () => {
+            const { guide, ...templates } = values;
+            return update("save", {
+              id: copy2 ? void 0 : preset.id,
+              guide,
+              templates,
+              name: name.value,
+              description: description.value
+            });
+          }, "primary"));
+        }
+        const topBadge = locked ? el("span", "pp-badge muted", "\u5185\u7F6E\u53EA\u8BFB") : el("span", "pp-badge review", copy2 ? "\u65B0\u5EFA\u526F\u672C" : "\u81EA\u5B9A\u4E49");
+        area.replaceChildren(
+          el("div", "pp-row-between", el("span", "pp-label", "\u9009\u62E9\u9884\u8BBE"), topBadge),
+          choices,
+          el("div", "pp-grid-2", field("\u540D\u79F0", name), field("\u7B80\u4ECB", description)),
+          pills,
+          text,
+          hint,
+          footer
+        );
+      }
+      show(data.defaultReplyStyleId);
+    }
+    function renderSettings() {
+      const repos = [.../* @__PURE__ */ new Set([...data.selectedRepos || [], ...data.repos || [], ...(data.accountRepos || []).map((e) => e.repo)])];
+      const repoSel = select(repos.map((slug) => [slug, slug]));
+      const details = el("div", "pp-stack");
+      function edit() {
+        const slug = repoSel.value;
+        const config = data.repoConfigs?.[slug] || {};
+        const pathInput = input(data.localPaths?.[slug], "/path/to/repo");
+        const versionInput = input(data.targetVersions?.[slug], "\u7559\u7A7A\u5199\u300C\u4E0B\u4E2A\u7248\u672C\u300D\uFF0C\u586B - \u7701\u7565");
+        const forkInput = input(config.forkRepo, "\u53EF\u9009\uFF0C\u4F8B\u5982 username/repo");
+        const meta = data.meta?.[slug] || (data.accountRepos || []).find((e) => e.repo === slug);
+        const detectedLabel = meta ? meta.canPush ? "\u7EF4\u62A4\u8005" : "\u8D21\u732E\u8005" : "\u5F85\u8BC6\u522B";
+        const roleSel = select([
+          ["auto", `\u81EA\u52A8\u8BC6\u522B\uFF08\u5F53\u524D\uFF1A${detectedLabel}\uFF09`],
+          ["maintainer", "\u7EF4\u62A4\u8005\u6A21\u5F0F"],
+          ["contributor", "\u8D21\u732E\u8005\u6A21\u5F0F"]
+        ], config.roleMode || "auto");
+        const styleSel = select([["", "\u8DDF\u968F\u5168\u5C40\u9ED8\u8BA4"], ...styleOptions()], config.replyStyleId || "");
+        const locateBox = el("div", "pp-locate-list hidden");
+        const locateBtn = button("\u81EA\u52A8\u67E5\u627E", async () => {
+          locateBox.classList.add("hidden");
+          locateBox.replaceChildren();
+          const res = await api("/repos/locate", { repo: slug, workspacePaths: await host.paths?.() || [] });
+          const matches = res.matches || [];
+          if (res.forkRepo && !forkInput.value.trim()) forkInput.value = res.forkRepo;
+          if (!matches.length) {
+            notify(res.forkRepo ? `\u672A\u627E\u5230\u672C\u5730\u76EE\u5F55\uFF0C\u4F46\u5DF2\u81EA\u52A8\u586B\u5165\u4E2A\u4EBA Fork\uFF1A${res.forkRepo}` : `\u672A\u5728\u672C\u673A\u5E38\u89C1\u76EE\u5F55\u627E\u5230\u5339\u914D ${slug} \u7684 Git \u4ED3\u5E93\uFF0C\u8BF7\u624B\u52A8\u586B\u5199\u8DEF\u5F84`, res.forkRepo ? "success" : "info");
+            return;
+          }
+          if (matches.length === 1) {
+            pathInput.value = matches[0].localPath;
+            const fk = matches[0].forkRepo || res.forkRepo;
+            if (fk) forkInput.value = fk;
+            notify(`\u5DF2\u81EA\u52A8\u627E\u5230\uFF1A${matches[0].localPath}${matches[0].branch ? `\uFF08${matches[0].branch}\uFF09` : ""}${fk ? ` \xB7 Fork: ${fk}` : ""}\uFF0C\u70B9\u300C\u4FDD\u5B58\u914D\u7F6E\u300D\u751F\u6548`, "success");
+            return;
+          }
+          locateBox.append(el("div", "pp-muted-xs", `\u627E\u5230 ${matches.length} \u4E2A\u5339\u914D\u76EE\u5F55\uFF0C\u70B9\u51FB\u9009\u7528\uFF1A`));
+          for (const m of matches) {
+            const fk = m.forkRepo || res.forkRepo;
+            locateBox.append(button(
+              `${m.localPath}${m.branch ? ` \xB7 ${m.branch}` : ""}${fk ? ` (Fork: ${fk})` : ""}`,
+              () => {
+                pathInput.value = m.localPath;
+                if (fk) forkInput.value = fk;
+                locateBox.classList.add("hidden");
+                notify(`\u5DF2\u586B\u5165 ${m.localPath}${fk ? ` \u4E0E Fork: ${fk}` : ""}\uFF0C\u70B9\u300C\u4FDD\u5B58\u914D\u7F6E\u300D\u751F\u6548`, "success");
+              },
+              "ghost"
+            ));
+          }
+          locateBox.classList.remove("hidden");
+        }, "secondary");
+        const styleField = field("\u56DE\u590D\u98CE\u683C", styleSel);
+        const versionField = field("\u76EE\u6807\u7248\u672C", versionInput);
+        const forkField = field("\u4E2A\u4EBA Fork", forkInput);
+        const maintainerRow = el("div", "pp-grid-2", styleField, versionField);
+        const topRow = el("div", "pp-grid-2", field("\u5DE5\u4F5C\u6A21\u5F0F", roleSel), forkField);
+        function syncRoleFields() {
+          const isContributor = roleSel.value === "contributor" || roleSel.value === "auto" && meta && !meta.canPush;
+          maintainerRow.classList.toggle("hidden", isContributor);
+          forkField.classList.toggle("hidden", roleSel.value === "maintainer" || roleSel.value === "auto" && meta?.canPush);
+        }
+        roleSel.onchange = syncRoleFields;
+        syncRoleFields();
+        details.replaceChildren(
+          el(
+            "div",
+            "pp-field",
+            el("label", "pp-label", "\u672C\u5730\u4ED3\u5E93\u76EE\u5F55"),
+            el("div", "pp-input-row", pathInput, locateBtn),
+            locateBox
+          ),
+          topRow,
+          maintainerRow,
+          el(
+            "div",
+            "pp-drawer-actions",
+            button("\u7BA1\u7406\u56DE\u590D\u98CE\u683C\u9884\u8BBE\u2026", manageStyles, "ghost"),
+            button("\u4FDD\u5B58\u914D\u7F6E", async () => {
+              Object.assign(data, await api("/repos/config", {
+                repo: slug,
+                roleMode: roleSel.value,
+                forkRepo: forkInput.value,
+                localPath: pathInput.value,
+                targetVersion: versionInput.value,
+                replyStyleId: styleSel.value
+              }));
+              settingsOpen = false;
+              settings.classList.add("hidden");
+              notify(`\u5DF2\u4FDD\u5B58 ${slug} \u914D\u7F6E`, "success");
+              await refresh();
+            }, "primary")
+          )
+        );
+      }
+      repoSel.onchange = edit;
+      if (repos.length) edit();
+      else {
+        details.replaceChildren(
+          el("div", "pp-empty-inline", "\u8BF7\u5148\u6DFB\u52A0\u6216\u52FE\u9009\u4E00\u4E2A GitHub \u4ED3\u5E93"),
+          el("div", "pp-drawer-actions", button("\u7BA1\u7406\u56DE\u590D\u98CE\u683C\u9884\u8BBE\u2026", manageStyles, "secondary"))
+        );
+      }
+      const head = el(
+        "div",
+        "pp-drawer-head",
+        el("span", "pp-drawer-title", "\u4ED3\u5E93\u4E0E\u98CE\u683C\u914D\u7F6E"),
+        iconButton(ICONS.close(), "\u6536\u8D77\u914D\u7F6E", () => {
+          settingsOpen = false;
+          settings.classList.add("hidden");
+        })
+      );
+      replaceNodes(settings, head, repos.length ? field("\u76EE\u6807\u4ED3\u5E93", repoSel) : null, details);
+    }
+    function pickerSummaryText() {
+      const sel = data.selectedRepos || [];
+      if (!sel.length) return "\u9009\u62E9\u4ED3\u5E93\u2026";
+      if (sel.length === 1) return sel[0];
+      return `${sel[0].split("/")[1] || sel[0]} \u7B49 ${sel.length} \u4E2A\u4ED3\u5E93`;
+    }
+    function setPickerOpen(open) {
+      pickerOpen = open;
+      pickerMenu.classList.toggle("hidden", !open);
+      pickerBtn.classList.toggle("open", open);
+      if (open) renderPickerMenu();
+    }
+    function renderPickerMenu() {
+      const searchInput = input("", "\u6A21\u7CCA\u641C\u7D22\u4ED3\u5E93\uFF0C\u6216\u8F93\u5165 owner/repo / URL\u2026", "pp-input sm");
+      const optionsList = el("div", "pp-picker-list");
+      const selected = new Set(data.selectedRepos || []);
+      const accountMap = new Map((data.accountRepos || []).map((e) => [e.repo, e]));
+      const repos = [.../* @__PURE__ */ new Set([...data.repos || [], ...(data.accountRepos || []).map((e) => e.repo)])];
+      const quickCount = el("span", "pp-muted-xs", `\u5DF2\u9009 ${selected.size} \u4E2A`);
+      let remoteResults = [];
+      let remoteLoading = false;
+      let remoteError = "";
+      let remoteTicket = 0;
+      let remoteTimer;
+      const save = async (route, args) => {
+        clearTimeout(remoteTimer);
+        Object.assign(data, await api(route, args));
+        pickerBtnLabel.textContent = pickerSummaryText();
+        setPickerOpen(false);
+        await refresh();
+      };
+      const looksLikeDirectSlug = (value) => {
+        const s = value.trim();
+        return /^[\w][\w.-]*\/[\w.-]+$/.test(s) || /^https?:\/\/github\.com\/|^git@github\.com:/i.test(s);
+      };
+      const addBtn = button("\u6DFB\u52A0", () => {
+        const val = searchInput.value.trim();
+        if (!val) return;
+        if (looksLikeDirectSlug(val)) return save("/repos/add", { repo: val });
+        return triggerRemoteSearch(val, true);
+      }, "secondary");
+      function updateCount() {
+        quickCount.textContent = `\u5DF2\u9009 ${selected.size} \u4E2A`;
+      }
+      function draw() {
+        optionsList.replaceChildren();
+        const q = searchInput.value.trim();
+        addBtn.textContent = looksLikeDirectSlug(q) ? "\u6DFB\u52A0" : "\u641C\u8FDC\u7AEF";
+        const scored = repos.map((repo) => ({ repo, score: fuzzyScoreRepo(repo, q) })).filter((entry) => entry.score > 0);
+        if (q) scored.sort((a, b) => b.score - a.score || a.repo.localeCompare(b.repo));
+        if (scored.length) {
+          for (const { repo } of scored) {
+            const acc = accountMap.get(repo);
+            const box = el("input", "pp-checkbox");
+            box.type = "checkbox";
+            box.checked = selected.has(repo);
+            box.onchange = () => {
+              if (box.checked) selected.add(repo);
+              else selected.delete(repo);
+              updateCount();
+            };
+            const nameSpan = el("span", "pp-repo-name", repo);
+            nameSpan.title = repo;
+            const left = el("label", "pp-repo-check", box, nameSpan);
+            const right = el("div", "pp-repo-right");
+            if (acc && acc.openIssuesCount > 0) {
+              right.append(el("span", "pp-count-pill", String(acc.openIssuesCount)));
+            }
+            if ((data.repos || []).includes(repo)) {
+              right.append(button("\u79FB\u9664", () => save("/repos/remove", { repo }), "link-danger"));
+            }
+            optionsList.append(el("div", "pp-repo-row", left, right));
+          }
+        } else if (!remoteLoading && !remoteResults.length) {
+          optionsList.append(el("div", "pp-empty-inline", q ? "\u672C\u5730/\u8D26\u53F7\u4ED3\u5E93\u65E0\u5339\u914D\uFF0C\u6B63\u5728\u6216\u53EF\u70B9\u51FB\u300C\u641C\u8FDC\u7AEF\u300D\u67E5\u627E GitHub \u4ED3\u5E93" : "\u6682\u65E0\u4ED3\u5E93"));
+        }
+        if (q.length >= 1) {
+          const localSet = new Set(repos.map((r) => r.toLowerCase()));
+          const merged = [];
+          const seen = new Set(localSet);
+          for (const item of remoteResults) {
+            const k = item.repo.toLowerCase();
+            if (seen.has(k)) continue;
+            seen.add(k);
+            merged.push(item);
+          }
+          const cachedMatches = (data.recentRemoteRepos || []).filter((item) => !seen.has(item.repo.toLowerCase())).map((item) => ({ item, score: fuzzyScoreRepo(item.repo, q) })).filter((entry) => entry.score > 0).sort((a, b) => b.score - a.score).map((entry) => entry.item);
+          for (const item of cachedMatches) {
+            seen.add(item.repo.toLowerCase());
+            merged.push(item);
+          }
+          if (remoteLoading || merged.length || remoteError) {
+            optionsList.append(el(
+              "div",
+              "pp-picker-section-title",
+              remoteLoading ? "\u6B63\u5728\u641C\u7D22 GitHub \u4ED3\u5E93\u2026" : remoteError ? `\u8FDC\u7AEF\u641C\u7D22\u53D7\u9650\uFF1A${remoteError}` : "GitHub \u8FDC\u7AEF\u4ED3\u5E93"
+            ));
+          }
+          for (const item of merged) {
+            const info = el(
+              "div",
+              "pp-remote-info",
+              el(
+                "div",
+                "pp-remote-head",
+                el("span", "pp-repo-name", item.repo),
+                item.stars > 0 ? el("span", "pp-count-pill", `\u2605 ${item.stars >= 1e3 ? (item.stars / 1e3).toFixed(1) + "k" : item.stars}`) : null
+              ),
+              item.description ? el("div", "pp-remote-desc", item.description) : null
+            );
+            optionsList.append(el(
+              "div",
+              "pp-repo-row remote",
+              info,
+              button("\u6DFB\u52A0", () => save("/repos/add", { repo: item.repo }), "link")
+            ));
+          }
+        }
+      }
+      async function triggerRemoteSearch(q, immediate = false) {
+        clearTimeout(remoteTimer);
+        const query = String(q || "").trim();
+        if (query.length < 2 || looksLikeDirectSlug(query) || !data.auth?.ok) {
+          remoteLoading = false;
+          remoteError = "";
+          remoteResults = [];
+          draw();
+          return;
+        }
+        const run = async () => {
+          const ticket = ++remoteTicket;
+          remoteLoading = true;
+          remoteError = "";
+          draw();
+          try {
+            const res = await api("/repos/search", { query, perPage: 8 });
+            if (res.recentRemoteRepos) data.recentRemoteRepos = res.recentRemoteRepos;
+            if (ticket !== remoteTicket || !pickerOpen) return;
+            remoteResults = res.items || [];
+          } catch (err) {
+            if (ticket !== remoteTicket || !pickerOpen) return;
+            remoteResults = [];
+            remoteError = err.message || "\u641C\u7D22\u5931\u8D25";
+          } finally {
+            if (ticket === remoteTicket && pickerOpen) {
+              remoteLoading = false;
+              draw();
+            }
+          }
+        };
+        if (immediate) return run();
+        remoteTimer = setTimeout(run, 350);
+      }
+      searchInput.oninput = () => {
+        draw();
+        triggerRemoteSearch(searchInput.value, false);
+      };
+      searchInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && searchInput.value.trim()) {
+          if (looksLikeDirectSlug(searchInput.value)) save("/repos/add", { repo: searchInput.value.trim() }).catch(fail);
+          else triggerRemoteSearch(searchInput.value, true);
+        }
       });
-      state.tasks[key] = res.task;
-      showBanner(`已向 ${repo}#${num} 会话发送 push & reply，将按 Motty 风格回复并自动关闭`, 'success');
-      if (res.sessionId && window.sidecar?.ui?.toggleConversation) {
-        window.sidecar.ui.toggleConversation(res.sessionId);
-      }
-    } catch (err) {
-      showBanner(`发送失败：${err.message}`, 'error');
-    } finally {
-      state.busyKeys.delete(key);
-      renderList();
+      draw();
+      const quickBar = el(
+        "div",
+        "pp-picker-quick",
+        quickCount,
+        el(
+          "div",
+          "pp-picker-quick-btns",
+          button("\u5168\u9009", () => {
+            repos.forEach((r) => selected.add(r));
+            updateCount();
+            draw();
+          }, "link"),
+          button("\u6709\u5F85\u529E", () => {
+            selected.clear();
+            (data.accountRepos || []).filter((e) => e.openIssuesCount > 0).forEach((e) => selected.add(e.repo));
+            updateCount();
+            draw();
+          }, "link"),
+          button("\u6E05\u7A7A", () => {
+            selected.clear();
+            updateCount();
+            draw();
+          }, "link")
+        )
+      );
+      pickerMenu.replaceChildren(
+        el("div", "pp-picker-add", searchInput, addBtn),
+        quickBar,
+        optionsList,
+        el(
+          "div",
+          "pp-picker-footer",
+          button("\u53D6\u6D88", () => {
+            clearTimeout(remoteTimer);
+            setPickerOpen(false);
+          }, "ghost"),
+          button("\u5E94\u7528\u9009\u62E9", () => save("/repos/select-multi", { repos: [...selected] }), "primary")
+        )
+      );
+      setTimeout(() => searchInput.focus(), 0);
     }
-  }
-
-  async function handleCancel(repo, num) {
-    const key = itemKey(repo, num);
-    try {
-      const res = await apiFetch('/api/tasks/cancel', {
-        repo,
-        kind: state.kind,
-        number: num,
+    function renderPicker() {
+      pickerBtnLabel.textContent = pickerSummaryText();
+      if (pickerOpen) renderPickerMenu();
+    }
+    pickerBtn.onclick = (e) => {
+      e.stopPropagation();
+      setPickerOpen(!pickerOpen);
+    };
+    const onDocClick = (e) => {
+      if (pickerOpen && !pickerWrap.contains(e.target)) setPickerOpen(false);
+    };
+    document.addEventListener("click", onDocClick);
+    async function reply(ref) {
+      const ticket = ++modalGeneration;
+      const info = await api("/detail", { ...ref, close: false });
+      if (ticket !== modalGeneration || info.viewer !== data.viewer || disposed) return;
+      const { detail, allowedActions } = info;
+      const { dialog, body } = modal(`#${ref.number} ${detail.title}`, `${ref.repo} \xB7 ${ref.kind === "pr" ? "Pull Request" : "Issue"}`);
+      if (info.pendingDirect) {
+        const pending = info.pendingDirect;
+        const actionText = pending.mergePr ? "\u5408\u5E76\u540E\u8BC4\u8BBA" : pending.close ? "\u8BC4\u8BBA\u540E\u5173\u95ED" : "\u4EC5\u8BC4\u8BBA";
+        body.append(el(
+          "div",
+          "pp-notice amber",
+          el("div", "pp-notice-title", `\u68C0\u6D4B\u5230\u4E0A\u6B21\u672A\u5B8C\u6210\u7684\u76F4\u53D1\u64CD\u4F5C\uFF08${actionText}\uFF09`),
+          el("pre", "pp-pre sm", pending.body),
+          button("\u7EED\u505A\u672A\u5B8C\u6210\u6B65\u9AA4", async () => {
+            if (!await confirmAction(`\u6838\u67E5 ${ref.repo}#${ref.number}\uFF0C\u7EE7\u7EED\u6267\u884C\u300C${actionText}\u300D\uFF1F`)) return;
+            await api("/direct-reply", { ...ref, ...pending });
+            drafts.open(info.viewer, ref).request()("");
+            dialog.close();
+            notify("\u5DF2\u8865\u5B8C\u672A\u5B8C\u6210\u6B65\u9AA4", "success");
+            await refresh();
+          }, "primary")
+        ));
+      }
+      function openLightbox(src, alt, origUrl) {
+        const { body: lbBody } = modal(alt || "\u56FE\u7247\u9884\u89C8", origUrl ? "\u70B9\u51FB\u53F3\u4E0A\u89D2\u6216 Esc \u5173\u95ED" : "");
+        const fullImg = el("img", "pp-lightbox-img");
+        fullImg.src = src;
+        fullImg.alt = alt || "\u56FE\u7247";
+        fullImg.referrerPolicy = "no-referrer";
+        const link = origUrl ? el("a", "pp-btn ghost pp-lightbox-link", "\u5728\u6D4F\u89C8\u5668\u6253\u5F00\u539F\u56FE \u2197") : null;
+        if (link) {
+          link.href = origUrl;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+        }
+        appendNodes(lbBody, el("div", "pp-lightbox-stage", fullImg), link ? el("div", "pp-modal-footer", link) : null);
+      }
+      function makeImageNode(url, alt = "\u56FE\u7247") {
+        const wrap = el("div", "pp-md-img-wrap");
+        const img = el("img", "pp-md-img");
+        img.alt = alt || "\u56FE\u7247";
+        img.loading = "lazy";
+        img.referrerPolicy = "no-referrer";
+        img.title = "\u70B9\u51FB\u67E5\u770B\u5927\u56FE";
+        let triedProxy = false;
+        const showFallback = () => {
+          const a = el("a", "pp-md-img-fallback", `\u{1F5BC} ${alt && alt !== "image" ? alt : "\u67E5\u770B\u56FE\u7247"} \u2197`);
+          a.href = url;
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          wrap.replaceChildren(a);
+        };
+        img.onerror = async () => {
+          if (triedProxy) return showFallback();
+          triedProxy = true;
+          try {
+            const res = await api("/image", { url });
+            if (res?.dataUrl) {
+              img.src = res.dataUrl;
+              return;
+            }
+          } catch {
+          }
+          showFallback();
+        };
+        img.onclick = () => openLightbox(img.currentSrc || img.src, alt, url);
+        img.src = url;
+        wrap.append(img);
+        return wrap;
+      }
+      function appendInline(parent, text) {
+        const tokenRe = /<img\b[^>]*>|!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)|`([^`\n]+)`|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|\*\*([^*\n]+)\*\*|(https?:\/\/[^\s<>)\]]+)/gi;
+        let last = 0;
+        let m;
+        while ((m = tokenRe.exec(text)) !== null) {
+          if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
+          if (m[0].toLowerCase().startsWith("<img")) {
+            const parsed = extractHtmlImgAttrs(m[0]);
+            if (parsed) parent.append(makeImageNode(parsed.src, parsed.alt));
+            else parent.append(document.createTextNode(m[0]));
+          } else if (m[2]) {
+            const src = safeHttpsUrl(m[2]);
+            if (src) parent.append(makeImageNode(src, m[1] || "\u56FE\u7247"));
+            else parent.append(document.createTextNode(m[0]));
+          } else if (m[3]) {
+            parent.append(el("code", "pp-md-inline-code", m[3]));
+          } else if (m[5]) {
+            const href = safeHttpsUrl(m[5]);
+            if (href) {
+              const a = el("a", "pp-md-link", m[4]);
+              a.href = href;
+              a.target = "_blank";
+              a.rel = "noopener noreferrer";
+              parent.append(a);
+            } else {
+              parent.append(document.createTextNode(m[0]));
+            }
+          } else if (m[6]) {
+            parent.append(el("strong", "", m[6]));
+          } else if (m[7]) {
+            const rawUrl = m[7].replace(/[.,;:!?]+$/, "");
+            const trail = m[7].slice(rawUrl.length);
+            const href = safeHttpsUrl(rawUrl);
+            if (href) {
+              const label = rawUrl.length > 56 ? rawUrl.slice(0, 53) + "\u2026" : rawUrl;
+              const a = el("a", "pp-md-link", label);
+              a.href = href;
+              a.title = rawUrl;
+              a.target = "_blank";
+              a.rel = "noopener noreferrer";
+              parent.append(a);
+              if (trail) parent.append(document.createTextNode(trail));
+            } else {
+              parent.append(document.createTextNode(m[0]));
+            }
+          }
+          last = tokenRe.lastIndex;
+        }
+        if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+      }
+      function renderRichMarkdown(raw) {
+        const container = el("div", "pp-md");
+        const lines = String(raw || "").replace(/\r\n/g, "\n").split("\n");
+        let i = 0;
+        let paraLines = [];
+        const flushPara = () => {
+          if (!paraLines.length) return;
+          const p = el("div", "pp-md-p");
+          paraLines.forEach((ln, idx) => {
+            if (idx > 0) p.append(document.createElement("br"));
+            appendInline(p, ln);
+          });
+          container.append(p);
+          paraLines = [];
+        };
+        while (i < lines.length) {
+          const line = lines[i];
+          const trimmed = line.trim();
+          if (!trimmed) {
+            flushPara();
+            i++;
+            continue;
+          }
+          if (/^```/.test(trimmed)) {
+            flushPara();
+            const codeLines = [];
+            i++;
+            while (i < lines.length && !/^```/.test(lines[i].trim())) {
+              codeLines.push(lines[i]);
+              i++;
+            }
+            if (i < lines.length) i++;
+            container.append(el("pre", "pp-md-code", el("code", "", codeLines.join("\n"))));
+            continue;
+          }
+          if (/^>\s?/.test(trimmed)) {
+            flushPara();
+            const qLines = [];
+            while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+              qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+              i++;
+            }
+            const bq = el("blockquote", "pp-md-quote");
+            bq.append(renderRichMarkdown(qLines.join("\n")));
+            container.append(bq);
+            continue;
+          }
+          if (/^<img\b[^>]*>$/i.test(trimmed)) {
+            flushPara();
+            const parsed = extractHtmlImgAttrs(trimmed);
+            if (parsed) container.append(makeImageNode(parsed.src, parsed.alt));
+            i++;
+            continue;
+          }
+          const heading = trimmed.match(/^(#{1,4})\s+(.+)$/);
+          if (heading) {
+            flushPara();
+            const h = el("div", `pp-md-h h${heading[1].length}`);
+            appendInline(h, heading[2]);
+            container.append(h);
+            i++;
+            continue;
+          }
+          const bullet = trimmed.match(/^(?:[-*+]|\d+\.)\s+(.+)$/);
+          if (bullet) {
+            flushPara();
+            const li = el("div", "pp-md-li");
+            li.append(el("span", "pp-md-bullet", "\u2022"));
+            const span = el("span", "pp-md-li-body");
+            appendInline(span, bullet[1]);
+            li.append(span);
+            container.append(li);
+            i++;
+            continue;
+          }
+          paraLines.push(line);
+          i++;
+        }
+        flushPara();
+        return container;
+      }
+      function makeMessageCard({ author, createdAt, text, isOp = false }) {
+        const head = el(
+          "div",
+          "pp-msg-head",
+          el("span", "pp-msg-author", `@${author || "unknown"}`),
+          isOp ? el("span", "pp-msg-tag", "\u4F5C\u8005") : null,
+          createdAt ? el("span", "pp-msg-time", formatRelTime(createdAt)) : null
+        );
+        return el("div", `pp-msg-card${isOp ? " op" : ""}`, head, renderRichMarkdown(text || "\uFF08\u6B63\u6587\u4E3A\u7A7A\uFF09"));
+      }
+      const threadWrap = el("div", "pp-thread-scroll");
+      threadWrap.append(makeMessageCard({
+        author: detail.author?.login,
+        createdAt: detail.createdAt,
+        text: detail.body || "\uFF08\u6B63\u6587\u4E3A\u7A7A\uFF09",
+        isOp: true
+      }));
+      for (const c of detail.comments || []) {
+        threadWrap.append(makeMessageCard({
+          author: c.author,
+          createdAt: c.createdAt,
+          text: c.body,
+          isOp: c.author && detail.author?.login && c.author.toLowerCase() === detail.author.login.toLowerCase()
+        }));
+      }
+      const contextDetails = el(
+        "details",
+        "pp-discussion",
+        el("summary", "pp-collapse-summary", `\u67E5\u770B\u539F\u6587\u4E0E\u8BA8\u8BBA\uFF08${detail.comments.length} \u6761\u8BC4\u8BBA\uFF09`),
+        threadWrap
+      );
+      const draft = drafts.open(info.viewer, ref);
+      const bodyArea = el("textarea", "pp-textarea");
+      bodyArea.rows = 8;
+      bodyArea.placeholder = "\u8F93\u5165\u56DE\u590D\u6B63\u6587\u2026";
+      bodyArea.value = draft.edited ? draft.body : info.replyDraft;
+      bodyArea.oninput = () => draft.edit(bodyArea.value);
+      const choices = [["comment", "\u4EC5\u53D1\u8868\u8BC4\u8BBA"]];
+      if (allowedActions.close) choices.push(["close", ref.kind === "pr" ? "\u8BC4\u8BBA\u540E\u5173\u95ED PR" : "\u8BC4\u8BBA\u540E\u5173\u95ED Issue"]);
+      if (allowedActions.mergePr) choices.push(["merge", "Squash \u5408\u5E76\u540E\u8BC4\u8BBA"]);
+      const modeSel = select(choices);
+      const versionInput = input(info.targetVersion, "\u7559\u7A7A\u5199\u300C\u4E0B\u4E2A\u7248\u672C\u300D\uFF0C\u586B - \u7701\u7565");
+      const shaInput = input(info.matchedSha, "\u77ED SHA\uFF0C\u5982 bbfc367");
+      const tplSel = select(TEMPLATES, info.suggestedTemplate);
+      const styleSel = select([["", "\u8DDF\u968F\u4ED3\u5E93\u98CE\u683C"], ...styleOptions()]);
+      const buildArgs = () => ({
+        ...ref,
+        item: { repo: ref.repo, kind: ref.kind, number: ref.number, title: detail.title, state: detail.state, merged: detail.merged, labels: detail.labels },
+        workflowRole: allowedActions.workflowRole,
+        close: modeSel.value === "close",
+        mergePr: modeSel.value === "merge",
+        template: tplSel.value,
+        shortSha: shaInput.value,
+        targetVersion: versionInput.value,
+        overrideStyleId: styleSel.value
       });
-      delete state.tasks[key];
-      showBanner(res.banner || '已取消会话');
-      renderList();
-    } catch (err) {
-      showBanner(err.message, 'error');
-    }
-  }
-
-  async function handleReopen(repo, num) {
-    const key = itemKey(repo, num);
-    state.busyKeys.add(key);
-    renderList();
-    try {
-      await apiFetch('/api/reopen', { repo, kind: state.kind, number: num });
-      showBanner(`已重新打开 ${repo}#${num}`, 'success');
-      await loadItems(true);
-    } catch (err) {
-      showBanner(`重新打开失败：${err.message}`, 'error');
-    } finally {
-      state.busyKeys.delete(key);
-      renderList();
-    }
-  }
-
-  function updateSubmitBtnLabel() {
-    if (!state.modalItem) return;
-    if (state.modalItem.kind === 'pr' && els.chkMerge.checked) {
-      els.btnModalSubmit.textContent = '合并并回复';
-    } else if (els.chkClose.checked) {
-      els.btnModalSubmit.textContent = '回复并关闭';
-    } else {
-      els.btnModalSubmit.textContent = '仅发表评论';
-    }
-  }
-
-  async function handleVerify(repo, num) {
-    const key = itemKey(repo, num);
-    state.busyKeys.add(key);
-    renderList();
-    try {
-      const res = await apiFetch('/api/verify', {
-        repo,
-        kind: state.kind,
-        number: num,
-        workspacePath: state.localPaths[repo] || state.workspacePaths[0] || '',
-        projectId: state.projectId,
-      });
-      state.tasks[key] = res.task;
-      showBanner(`已创建 ${repo}#${num} 只读代码核查会话，Agent 将读代码确认是否已解决…`, 'success');
-      if (res.sessionId && window.sidecar?.ui?.toggleConversation) {
-        window.sidecar.ui.toggleConversation(res.sessionId);
+      async function regenerate() {
+        if (draft.edited && !await confirmAction("\u68C0\u6D4B\u5230\u4F60\u5DF2\u624B\u52A8\u7F16\u8F91\u8349\u7A3F\uFF0C\u662F\u5426\u7528\u6A21\u677F\u66FF\u6362\uFF1F", "\u66FF\u6362\u8349\u7A3F", "\u4FDD\u7559\u539F\u7A3F")) return;
+        const apply = draft.request();
+        const response = await api("/draft", buildArgs());
+        if (dialog.open && ticket === modalGeneration && apply(response.draft)) bodyArea.value = draft.body;
       }
-    } catch (err) {
-      showBanner(`创建核查会话失败：${err.message}`, 'error');
-    } finally {
-      state.busyKeys.delete(key);
-      renderList();
-    }
-  }
-
-  async function openReplyModal(repo, num) {
-    const item = state.items.find((i) => i.repo === repo && i.number === num);
-    if (!item) return;
-    state.modalItem = item;
-    const task = state.tasks[itemKey(repo, num)];
-
-    els.replyModalTitle.textContent = `#${item.number} ${item.title}`;
-    els.replyModalSub.textContent = `${repo} · ${item.kind === 'pr' ? 'Pull Request' : 'Issue'}`;
-    els.verifyNotice.classList.add('hidden');
-    els.detailPreview.textContent = '正在加载详情…';
-    els.detailPreview.classList.remove('hidden');
-    els.replyBody.value = '';
-    els.chkCloseLabel.textContent = item.kind === 'pr' ? '回复后关闭 PR' : '回复后自动关闭 Issue';
-    els.chkClose.checked = false;
-    els.chkMergeWrap.classList.toggle('hidden', item.kind !== 'pr');
-    els.chkMerge.checked = false;
-    els.btnModalSendSession.classList.toggle('hidden', !task?.sessionId);
-    updateSubmitBtnLabel();
-    els.replyModal.classList.remove('hidden');
-
-    try {
-      const res = await apiFetch('/api/detail', { repo, kind: item.kind, number: num });
-      state.modalTemplate = res.suggestedTemplate || 'bug';
-      const matched = Array.isArray(res.relatedCommits) ? res.relatedCommits : [];
-      els.replySha.value = res.matchedSha || '';
-      els.replyVer.value = res.targetVersion || '';
-      els.replyBody.value = res.replyDraft || '';
-      els.detailPreview.textContent = (res.detail?.body || '（正文为空）').slice(0, 1200);
-
-      if (matched.length > 0) {
-        els.verifyNotice.className = 'ghip-verify-notice matched';
-        els.verifyNotice.textContent = `在本地 git log 中找到关联提交：${matched[0].sha}（${matched[0].subject}）。注意：仅凭提交信息未读代码核验，关闭前建议先点「读代码核查」。`;
-      } else {
-        els.verifyNotice.className = 'ghip-verify-notice';
-        els.verifyNotice.textContent = `未读代码核验，且本地 git log 未找到引用 #${num} 的提交。上方回复仅为模板草稿，切勿直接关闭；请先点「读代码核查」或「解决」让 Agent 核对代码。`;
+      for (const ctrl of [styleSel, tplSel, versionInput, shaInput, modeSel]) {
+        ctrl.onchange = () => regenerate().catch(fail);
       }
-      syncTemplatePills();
-    } catch (err) {
-      els.detailPreview.textContent = `加载详情失败：${err.message}`;
-    }
-  }
-
-  function syncTemplatePills() {
-    for (const btn of els.tplPills.querySelectorAll('.ghip-pill')) {
-      btn.classList.toggle('active', btn.dataset.tpl === state.modalTemplate);
-    }
-  }
-
-  async function regenerateDraft() {
-    if (!state.modalItem) return;
-    try {
-      const res = await apiFetch('/api/draft', {
-        repo: state.modalItem.repo,
-        kind: state.modalItem.kind,
-        number: state.modalItem.number,
-        template: state.modalTemplate,
-        shortSha: els.replySha.value.trim(),
-        nextVersion: els.replyVer.value.trim(),
-      });
-      els.replyBody.value = res.draft || '';
-      if (state.modalTemplate === 'need-info') {
-        els.chkClose.checked = false;
-      }
-      updateSubmitBtnLabel();
-    } catch (err) {
-      showBanner(err.message, 'error');
-    }
-  }
-
-  function closeModal() {
-    els.replyModal.classList.add('hidden');
-    state.modalItem = null;
-  }
-
-  // Event bindings
-  els.btnRefresh.addEventListener('click', () => loadItems(false));
-  els.bannerClose.addEventListener('click', hideBanner);
-
-  els.repoPickerBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    setPickerOpen(!state.pickerOpen);
-  });
-  document.addEventListener('click', (e) => {
-    if (state.pickerOpen && !els.repoPicker.contains(e.target)) {
-      setPickerOpen(false);
-    }
-  });
-
-  els.repoPickerSearch.addEventListener('input', () => {
-    state.pickerFilter = els.repoPickerSearch.value;
-    renderRepos();
-  });
-
-  els.btnRefreshRepos.addEventListener('click', async () => {
-    try {
-      const res = await apiFetch('/api/repos/account', { force: true });
-      state.accountRepos = res.accountRepos || [];
-      renderRepos();
-      showBanner(`已同步 ${state.accountRepos.length} 个 GitHub 账号仓库`, 'success');
-    } catch (err) {
-      showBanner(`刷新仓库失败：${err.message}`, 'error');
-    }
-  });
-
-  els.btnSelectOpenRepos.addEventListener('click', () => {
-    const withOpen = allAvailableRepos().filter((x) => (x.openIssuesCount || 0) > 0).map((x) => x.repo);
-    if (withOpen.length === 0) {
-      showBanner('当前账号仓库中未检测到带未关闭数标记的仓库');
-      return;
-    }
-    applySelectedRepos(withOpen);
-  });
-
-  els.btnSelectAllRepos.addEventListener('click', () => {
-    const all = allAvailableRepos().map((x) => x.repo);
-    if (all.length === 0) return;
-    applySelectedRepos(all);
-  });
-
-  els.btnClearRepos.addEventListener('click', () => {
-    const all = allAvailableRepos().map((x) => x.repo);
-    if (all.length === 0) return;
-    applySelectedRepos([state.selectedRepos[0] || all[0]]);
-  });
-
-  els.repoPickerList.addEventListener('change', (e) => {
-    const input = e.target.closest('[data-repo-toggle]');
-    if (!input) return;
-    const repo = input.dataset.repoToggle;
-    const set = new Set(state.selectedRepos);
-    if (input.checked) set.add(repo);
-    else set.delete(repo);
-    const ordered = allAvailableRepos().map((x) => x.repo).filter((r) => set.has(r));
-    applySelectedRepos(ordered);
-  });
-
-  els.repoPickerList.addEventListener('click', async (e) => {
-    const delBtn = e.target.closest('[data-repo-del]');
-    if (!delBtn) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const repo = delBtn.dataset.repoDel;
-    try {
-      const res = await apiFetch('/api/repos/remove', { repo });
-      state.repos = res.repos || [];
-      state.selectedRepos = res.selectedRepos || [];
-      renderRepos();
-      await loadItems(false);
-    } catch (err) {
-      showBanner(err.message, 'error');
-    }
-  });
-
-  els.btnAddRepo.addEventListener('click', () => {
-    setPickerOpen(false);
-    els.configPanel.classList.add('hidden');
-    els.addRepoPanel.classList.toggle('hidden');
-    if (!els.addRepoPanel.classList.contains('hidden')) {
-      els.inputRepo.focus();
-    }
-  });
-  els.btnCancelAdd.addEventListener('click', () => els.addRepoPanel.classList.add('hidden'));
-  els.btnConfirmAdd.addEventListener('click', async () => {
-    const repo = els.inputRepo.value.trim();
-    const localPath = els.inputLocalPath.value.trim();
-    if (!repo) return;
-    try {
-      const res = await apiFetch('/api/repos/add', { repo, localPath });
-      state.repos = res.repos || [];
-      state.selectedRepos = res.selectedRepos || [];
-      state.localPaths = res.localPaths || state.localPaths;
-      els.inputRepo.value = '';
-      els.inputLocalPath.value = '';
-      els.addRepoPanel.classList.add('hidden');
-      renderRepos();
-      await loadItems(false);
-    } catch (err) {
-      showBanner(err.message, 'error');
-    }
-  });
-
-  els.btnRepoConfig.addEventListener('click', () => {
-    if (allAvailableRepos().length === 0) return;
-    setPickerOpen(false);
-    els.addRepoPanel.classList.add('hidden');
-    els.configPanel.classList.toggle('hidden');
-    if (!els.configPanel.classList.contains('hidden')) {
-      renderConfigRepoOptions();
-    }
-  });
-  els.cfgRepoSelect.addEventListener('change', () => {
-    syncConfigFields(els.cfgRepoSelect.value);
-  });
-  els.btnCancelCfg.addEventListener('click', () => els.configPanel.classList.add('hidden'));
-  els.btnSaveCfg.addEventListener('click', async () => {
-    const targetRepo = els.cfgRepoSelect.value;
-    if (!targetRepo) return;
-    try {
-      const res = await apiFetch('/api/repos/config', {
-        repo: targetRepo,
-        localPath: els.cfgLocalPath.value.trim(),
-        targetVersion: els.cfgTargetVersion.value.trim(),
-      });
-      state.localPaths = res.localPaths || {};
-      state.targetVersions = res.targetVersions || {};
-      els.configPanel.classList.add('hidden');
-      showBanner(`已保存 ${targetRepo} 配置`, 'success');
-      await loadItems(true);
-    } catch (err) {
-      showBanner(err.message, 'error');
-    }
-  });
-
-  els.btnRemoveRepo.addEventListener('click', async () => {
-    if (state.selectedRepos.length === 0) return;
-    try {
-      let lastRes = null;
-      for (const r of [...state.selectedRepos]) {
-        lastRes = await apiFetch('/api/repos/remove', { repo: r });
-      }
-      if (lastRes) {
-        state.repos = lastRes.repos || [];
-        state.selectedRepos = lastRes.selectedRepos || [];
-      }
-      renderRepos();
-      await loadItems(false);
-    } catch (err) {
-      showBanner(err.message, 'error');
-    }
-  });
-
-  document.querySelectorAll('.ghip-tab').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('.ghip-tab').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      state.kind = btn.dataset.kind;
-      loadItems(false);
-    });
-  });
-
-  document.querySelectorAll('.ghip-filter').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('.ghip-filter').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      state.filter = btn.dataset.filter;
-      loadItems(false);
-    });
-  });
-
-  let searchTimer = null;
-  els.searchInput.addEventListener('input', () => {
-    state.search = els.searchInput.value;
-    clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => loadItems(true), 220);
-  });
-
-  els.list.addEventListener('click', (e) => {
-    const target = e.target.closest('[data-act]');
-    if (!target) return;
-    const act = target.dataset.act;
-    const repo = target.dataset.repo;
-    const num = Number(target.dataset.num);
-    const task = state.tasks[itemKey(repo, num)];
-
-    if (act === 'solve') handleSolve(repo, num);
-    else if (act === 'push-reply') handlePushReply(repo, num);
-    else if (act === 'cancel') handleCancel(repo, num);
-    else if (act === 'reopen') handleReopen(repo, num);
-    else if (act === 'open-session' || act === 'continue') {
-      if (task?.sessionId && window.sidecar?.ui?.toggleConversation) {
-        window.sidecar.ui.toggleConversation(task.sessionId);
-      }
-    } else if (act === 'direct-reply' || act === 'open-detail') {
-      openReplyModal(repo, num);
-    }
-  });
-
-  els.tplPills.addEventListener('click', (e) => {
-    const pill = e.target.closest('[data-tpl]');
-    if (!pill) return;
-    state.modalTemplate = pill.dataset.tpl;
-    syncTemplatePills();
-    regenerateDraft();
-  });
-  els.btnRegenDraft.addEventListener('click', regenerateDraft);
-  els.chkClose.addEventListener('change', updateSubmitBtnLabel);
-  els.chkMerge.addEventListener('change', updateSubmitBtnLabel);
-  els.btnCloseModal.addEventListener('click', closeModal);
-  els.btnModalCancel.addEventListener('click', closeModal);
-
-  els.btnModalVerify.addEventListener('click', async () => {
-    if (!state.modalItem) return;
-    const { repo, number } = state.modalItem;
-    closeModal();
-    await handleVerify(repo, number);
-  });
-
-  els.btnModalSendSession.addEventListener('click', async () => {
-    if (!state.modalItem) return;
-    const { repo, number } = state.modalItem;
-    closeModal();
-    await handlePushReply(repo, number);
-  });
-
-  els.btnModalSubmit.addEventListener('click', async () => {
-    if (!state.modalItem) return;
-    const body = els.replyBody.value.trim();
-    if (!body) {
-      showBanner('回复正文不能为空', 'error');
-      return;
-    }
-    els.btnModalSubmit.disabled = true;
-    try {
-      const { repo, kind, number } = state.modalItem;
-      await apiFetch('/api/direct-reply', {
-        repo,
-        kind,
-        number,
+      const isMaintainer = allowedActions.workflowRole === "maintainer";
+      appendNodes(
         body,
-        close: els.chkClose.checked,
-        mergePr: kind === 'pr' && els.chkMerge.checked,
-      });
-      closeModal();
-      showBanner(`已按 Motty 风格回复 ${repo}#${number}${els.chkClose.checked ? ' 并关闭' : ''}`, 'success');
-      await loadItems(true);
-    } catch (err) {
-      showBanner(`回复失败：${err.message}`, 'error');
-    } finally {
-      els.btnModalSubmit.disabled = false;
+        contextDetails,
+        detail.warnings?.length ? el("div", "pp-notice amber", detail.warnings.join("\uFF1B")) : null,
+        !isMaintainer ? el("div", "pp-notice info", "\u5F53\u524D\u4E3A\u5916\u90E8\u8D21\u732E/\u5BA1\u9605\u6A21\u5F0F\uFF0C\u4EC5\u53D1\u8868\u666E\u901A\u8BC4\u8BBA\uFF1B\u4EE3\u7801\u63D0\u4EA4\u8BF7\u4F7F\u7528\u5361\u7247\u300C\u63A8\u9001\u5E76\u63D0 PR\u300D\u3002") : null,
+        isMaintainer ? el("div", "pp-grid-2", field("\u6267\u884C\u52A8\u4F5C", modeSel), field("\u56DE\u590D\u98CE\u683C", styleSel)) : null,
+        isMaintainer ? el("div", "pp-grid-3", field("\u6A21\u677F\u7C7B\u578B", tplSel), field("\u63D0\u4EA4 SHA", shaInput), field("\u76EE\u6807\u7248\u672C", versionInput)) : null,
+        field("\u56DE\u590D\u6B63\u6587", bodyArea),
+        el(
+          "div",
+          "pp-modal-footer",
+          button("\u53D6\u6D88", () => dialog.close(), "ghost"),
+          isMaintainer ? button("\u5957\u7528\u6A21\u677F", regenerate, "secondary") : null,
+          button("\u53D1\u5E03\u56DE\u590D", async () => {
+            if (!await confirmAction(`\u786E\u8BA4\u5BF9 ${ref.repo}#${ref.number} \u6267\u884C\u300C${modeSel.selectedOptions[0].text}\u300D\uFF1F`, "\u786E\u8BA4\u53D1\u5E03", "\u53D6\u6D88")) return;
+            await api("/direct-reply", { ...buildArgs(), body: bodyArea.value });
+            draft.request()("");
+            dialog.close();
+            notify("\u5DF2\u53D1\u5E03\u56DE\u590D", "success");
+            await refresh();
+          }, "primary")
+        )
+      );
     }
-  });
-
-  async function bootstrap() {
-    try {
-      if (window.sidecar?.getWorkspaceUris) {
-        state.workspacePaths = await window.sidecar.getWorkspaceUris().catch(() => []);
+    async function copy(text) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        const area = Object.assign(el("textarea", "pp-textarea"), { value: text, rows: 12, readOnly: true });
+        modal("\u5C1A\u672A\u53D1\u9001\uFF0C\u8BF7\u624B\u52A8\u590D\u5236 Prompt").body.append(area);
+        area.select();
       }
-      state.projectId = await resolveHostProjectId();
-      const data = await apiFetch('/api/bootstrap', { workspacePaths: state.workspacePaths });
-      state.repos = data.repos || [];
-      state.accountRepos = data.accountRepos || [];
-      state.selectedRepos = Array.isArray(data.selectedRepos)
-        ? data.selectedRepos
-        : (data.selectedRepo ? [data.selectedRepo] : []);
-      state.localPaths = data.localPaths || {};
-      state.targetVersions = data.targetVersions || {};
-      state.gitInfo = data.gitInfo || {};
+    }
+    async function dispatch(path, ref, task) {
+      const push = path === "/push-reply";
+      const preview = host.preview?.(push, task) || false;
+      const workspacePaths = path === "/solve" ? await host.paths?.() || [] : void 0;
+      const prepared = await api(path, { ...ref, preview, workspacePaths, retry: push && task?.status === "failed" });
+      const text = prepared.message || prepared.prompt;
+      if (preview) {
+        await copy(text);
+        notify("\u5DF2\u590D\u5236\u5B8C\u6574 Prompt\uFF0C\u5C1A\u672A\u53D1\u9001", "info");
+        return;
+      }
+      if (prepared.clientManaged) {
+        let receipt;
+        try {
+          receipt = await host.send(prepared, copy);
+        } catch (error) {
+          receipt = { delivered: false, error: error.message };
+        }
+        const { taskId, runId } = prepared.task;
+        await api("/tasks/dispatch-ack", { taskId, runId, ...receipt });
+        notify(receipt.delivered ? "\u5DF2\u6D3E\u53D1\u5230\u4F1A\u8BDD" : receipt.error, receipt.delivered ? "success" : "error");
+      } else if (prepared.sessionId) {
+        host.open?.(prepared.sessionId);
+        notify("\u5DF2\u521B\u5EFA\u5E76\u6253\u5F00\u4F1A\u8BDD", "success");
+      }
+      await refresh();
+    }
+    function renderStatusBadge(task, item) {
+      if (task?.historical) return el("span", "pp-badge muted", "\u5386\u53F2");
+      if (task?.status && STATUS_META[task.status]) {
+        const m = STATUS_META[task.status];
+        return el("span", `pp-badge ${m.cls}`, m.pulse ? el("span", "pp-pulse") : null, m.text);
+      }
+      if (item.merged) return el("span", "pp-badge green", "\u5DF2\u5408\u5E76");
+      if (item.state !== "open") return el("span", "pp-badge closed", "\u5DF2\u5173\u95ED");
+      return el("span", "pp-badge open", "\u672A\u5F00\u59CB");
+    }
+    function card(item) {
+      const { repo, number, kind: itemKind, allowedActions: actions } = item;
+      const task = data.tasks?.[`${repo}#${number}`];
+      const ref = { repo, number, kind: itemKind, viewer: data.viewer, taskId: task?.taskId, runId: task?.runId };
+      const role = actions.workflowRole;
+      const badges = el(
+        "div",
+        "pp-badge-row",
+        role !== "maintainer" ? el("span", `pp-badge role-${role}`, role === "reviewer" ? "\u5BA1\u9605" : role === "author" ? "\u6211\u7684 PR" : "\u8D21\u732E") : null,
+        actions.assignedToOthers ? el("span", "pp-badge muted", "\u4ED6\u4EBA\u5DF2\u6307\u6D3E") : null,
+        renderStatusBadge(task, item)
+      );
+      const repoShort = (data.selectedRepos || []).length > 1 ? `${repo} ` : "";
+      const topRow = el(
+        "div",
+        "pp-card-top",
+        el("span", "pp-item-id", `${repoShort}#${number}`),
+        badges
+      );
+      const titleBtn = button(item.title, () => reply(ref), "title");
+      const assigneesText = (item.assignees || []).map((a) => `@${a.login}`).join(", ");
+      const metaRow = el(
+        "div",
+        "pp-card-meta",
+        el("span", "pp-author", `@${item.author?.login || "unknown"}`),
+        assigneesText ? el("span", "pp-dot-sep", "\xB7") : null,
+        assigneesText ? el("span", "pp-assignee", `\u6307\u6D3E: ${assigneesText}`) : null,
+        item.updatedAt ? el("span", "pp-dot-sep", "\xB7") : null,
+        item.updatedAt ? el("span", "pp-time", formatRelTime(item.updatedAt)) : null,
+        item.commentsCount > 0 ? el("span", "pp-dot-sep", "\xB7") : null,
+        item.commentsCount > 0 ? el("span", "pp-time", `${item.commentsCount} \u8BC4\u8BBA`) : null
+      );
+      const labelsRow = item.labels?.length ? el("div", "pp-labels") : null;
+      if (labelsRow) {
+        for (const lbl of item.labels.slice(0, 5)) {
+          const chip = el("span", "pp-label-chip", lbl.name);
+          const hex = safeHexColor(lbl.color);
+          if (hex) {
+            chip.style.borderColor = `${hex}55`;
+            chip.style.backgroundColor = `${hex}1f`;
+          }
+          labelsRow.append(chip);
+        }
+      }
+      const article = el("article", "pp-card", topRow, titleBtn, metaRow, labelsRow);
+      if (task?.prUrl && /^https:\/\//.test(task.prUrl)) {
+        const link = Object.assign(el("a", "pp-pr-link", `PR #${task.prNumber}`), {
+          href: task.prUrl,
+          target: "_blank",
+          rel: "noopener noreferrer"
+        });
+        if (host.link) link.onclick = (e) => {
+          e.preventDefault();
+          host.link(task.prUrl).catch(fail);
+        };
+        article.append(el(
+          "div",
+          "pp-pr-bar",
+          link,
+          task.prState ? el("span", "pp-badge muted", task.prState) : null,
+          task.reviewDecision ? el("span", "pp-badge review", task.reviewDecision) : null
+        ));
+      }
+      if (task?.status === "review" && task.localPath) {
+        article.append(el("pre", "pp-git-box", `${task.currentBranch || task.branch}
+${task.statusShort || "\u5DE5\u4F5C\u533A\u5E72\u51C0"}`));
+      }
+      if (task?.lastError) {
+        article.append(el("div", "pp-card-error", task.lastError));
+      }
+      const btnRow = el("div", "pp-card-actions");
+      const active = !task?.historical && ["running", "dispatching", "pushing"].includes(task?.status);
+      const uncertain = task?.operation === "push" && ["unknown", "pr_submitted"].includes(task.status);
+      if (actions.push || actions.retry) {
+        const name = role === "author" ? "\u63A8\u9001\u66F4\u65B0" : role === "contributor" ? "\u63A8\u9001\u5E76\u63D0 PR" : "\u63A8\u9001\u5E76\u56DE\u590D";
+        btnRow.append(button((actions.retry ? "\u91CD\u8BD5\uFF1A" : "") + name, () => dispatch("/push-reply", ref, task), "primary"));
+      } else if (!active && !uncertain) {
+        if (actions.solve) {
+          btnRow.append(button(role === "author" ? "\u66F4\u65B0 PR" : role === "contributor" ? "\u53C2\u4E0E\u8D21\u732E" : "\u89E3\u51B3", () => dispatch("/solve", ref), "primary"));
+        }
+        btnRow.append(button(role === "reviewer" ? "\u5BA1\u9605" : "\u6838\u67E5", () => dispatch("/verify", ref), "secondary"));
+      }
+      if (uncertain) btnRow.append(button("\u6838\u67E5\u8FDC\u7AEF", refresh, "secondary"));
+      if (task?.sessionId && host.open && !task.historical) btnRow.append(button("\u6253\u5F00\u4F1A\u8BDD", () => host.open(task.sessionId), "secondary"));
+      const update = async (path) => {
+        await api(path, ref);
+        await refresh();
+      };
+      if (task?.sessionId && task.operation !== "push" && ["running", "unknown"].includes(task.status) && !task.historical) {
+        btnRow.append(button("\u786E\u8BA4\u5DF2\u5B8C\u6210", () => update("/tasks/confirm-first"), "secondary"));
+      }
+      if (active && task.operation !== "push") btnRow.append(button("\u53D6\u6D88", () => update("/tasks/cancel"), "ghost"));
+      if (actions.reopen) {
+        btnRow.append(button("\u91CD\u5F00", async () => {
+          if (await confirmAction(`\u91CD\u65B0\u6253\u5F00 ${repo}#${number}\uFF1F`, "\u91CD\u65B0\u6253\u5F00", "\u53D6\u6D88")) await update("/reopen");
+        }, "ghost"));
+      }
+      if (!active) btnRow.append(button("\u76F4\u63A5\u56DE\u590D", () => reply(ref), "ghost"));
+      article.append(btnRow);
+      return article;
+    }
+    function renderItems(items) {
+      const q = search.value.trim().toLowerCase();
+      const visible = q ? (items || []).filter((item) => {
+        const numStr = `#${item.number}`;
+        return numStr.includes(q) || String(item.number) === q || item.repo.toLowerCase().includes(q) || item.title.toLowerCase().includes(q) || (item.author?.login || "").toLowerCase().includes(q) || (item.labels || []).some((l) => (l.name || "").toLowerCase().includes(q));
+      }) : items || [];
+      list.replaceChildren(...visible.map(card));
+      if (!visible.length) {
+        list.append(el("div", "pp-empty", data.selectedRepos?.length ? "\u5F53\u524D\u7B5B\u9009\u4E0B\u6CA1\u6709\u5339\u914D\u7684\u6761\u76EE" : "\u70B9\u51FB\u4E0A\u65B9\u300C\u9009\u62E9\u4ED3\u5E93\u300D\u52FE\u9009\u6216\u6DFB\u52A0 GitHub \u4ED3\u5E93"));
+      }
+    }
+    async function refresh() {
+      const ticket = ++generation;
+      const result = await api("/items", { repos: data.selectedRepos, kind, filter, search: "" });
+      if (ticket !== generation || disposed) return;
+      if (data.viewer !== result.viewer) {
+        modalGeneration++;
+        root.querySelectorAll("dialog").forEach((d) => d.close());
+        return bootstrap();
+      }
+      const prevRepos = (data.repos || []).join(",");
+      Object.assign(data, result);
+      if ((data.repos || []).join(",") !== prevRepos) renderPicker();
+      host.observe?.(Object.values(data.tasks || {}), refresh, fail);
+      renderItems(data.items);
+      if (data.errors?.length) notify(data.errors.map((e) => `${e.repo}: ${e.error}`).join("\uFF1B"), "error");
+    }
+    async function bootstrap() {
+      const result = await api("/bootstrap", { workspacePaths: await host.paths?.() || [] });
+      if (disposed) return;
+      Object.assign(data, result);
+      renderPicker();
       if (!data.auth?.ok) {
-        showBanner('未检测到 GitHub CLI 登录状态，请在终端执行 gh auth login', 'error');
+        list.replaceChildren(el("div", "pp-empty", "\u672A\u68C0\u6D4B\u5230 GitHub CLI \u767B\u5F55\uFF0C\u8BF7\u5728\u7EC8\u7AEF\u6267\u884C gh auth login \u540E\u70B9\u51FB\u53F3\u4E0A\u89D2\u5237\u65B0\u3002"));
+        notify(data.auth?.error || "GitHub CLI \u672A\u767B\u5F55", "error");
+        return;
       }
-      renderRepos();
-      await loadItems(false);
-    } catch (err) {
-      showBanner(`初始化失败：${err.message}`, 'error');
+      await refresh();
     }
-  }
-
-  if (window.sidecar?.onWorkspaceChange) {
-    window.sidecar.onWorkspaceChange(async (uris) => {
-      state.workspacePaths = uris || [];
-      const data = await apiFetch('/api/bootstrap', { workspacePaths: state.workspacePaths }).catch(() => null);
-      if (data?.detected?.repo && !state.repos.includes(data.detected.repo)) {
-        state.repos = data.repos || state.repos;
-        state.selectedRepos = data.selectedRepos || state.selectedRepos;
-        state.localPaths = data.localPaths || state.localPaths;
-        renderRepos();
+    const kindTabs = el("div", "pp-segmented");
+    for (const [id, label] of [["issue", "Issue"], ["pr", "PR"]]) {
+      const tab = button(label, () => {
+        kind = id;
+        for (const c of kindTabs.children) c.classList.remove("active");
+        tab.classList.add("active");
+        list.replaceChildren(el("div", "pp-empty", "\u52A0\u8F7D\u4E2D\u2026"));
+        return refresh();
+      }, "seg", { lock: false });
+      if (id === kind) tab.classList.add("active");
+      kindTabs.append(tab);
+    }
+    const filterTabs = el("div", "pp-segmented");
+    for (const [id, label] of [["open", "\u672A\u5173\u95ED"], ["all", "\u5168\u90E8"], ["mine", "\u6211\u7684"]]) {
+      const tab = button(label, () => {
+        filter = id;
+        for (const c of filterTabs.children) c.classList.remove("active");
+        tab.classList.add("active");
+        list.replaceChildren(el("div", "pp-empty", "\u52A0\u8F7D\u4E2D\u2026"));
+        return refresh();
+      }, "seg", { lock: false });
+      if (id === filter) tab.classList.add("active");
+      filterTabs.append(tab);
+    }
+    search.oninput = () => {
+      renderItems(data.items);
+    };
+    const reloadBtn = iconButton(ICONS.refresh(), "\u5237\u65B0\u5217\u8868", async (btn) => {
+      btn.classList.add("spinning");
+      try {
+        await (data.viewer ? refresh() : bootstrap());
+      } finally {
+        btn.classList.remove("spinning");
       }
     });
+    const cfgBtn = iconButton(ICONS.settings(), "\u4ED3\u5E93\u4E0E\u98CE\u683C\u914D\u7F6E", () => {
+      settingsOpen = !settingsOpen;
+      if (settingsOpen) renderSettings();
+      settings.classList.toggle("hidden", !settingsOpen);
+    });
+    const dockBtn = host.dock ? iconButton(ICONS.dock(), "\u505C\u9760\u53F3\u4FA7\u680F", host.dock) : null;
+    const header = el(
+      "header",
+      "pp-header",
+      el(
+        "div",
+        "pp-title-row",
+        el("div", "pp-brand", ICONS.brand(), el("span", "pp-title", "PatchPier")),
+        el("div", "pp-header-actions", dockBtn, reloadBtn, cfgBtn)
+      ),
+      pickerWrap,
+      el("div", "pp-bar-row", kindTabs, filterTabs),
+      searchWrap
+    );
+    root.classList.add("pp-root");
+    root.replaceChildren(header, banner, settings, list);
+    bootstrap().catch(fail);
+    const timer = setInterval(() => {
+      if (Object.values(data.tasks || {}).some((t) => ["running", "pushing", "pr_submitted"].includes(t.status))) {
+        refresh().catch(fail);
+      }
+    }, 15e3);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      clearTimeout(searchTimer);
+      clearTimeout(bannerTimer);
+      document.removeEventListener("click", onDocClick);
+      host.dispose?.();
+      root.replaceChildren();
+    };
   }
 
-  setInterval(() => {
-    const hasActive = Object.values(state.tasks).some((t) => t && (t.status === 'running' || t.status === 'pushing'));
-    if (hasActive && !state.loading) {
-      loadItems(true);
+  // packages/agy-plugin/sidecars/github_issues/web/agy-entry.mjs
+  function start() {
+    const root = document.querySelector("main");
+    if (!root) return;
+    const sidecar = window.sidecar;
+    const host = {
+      paths: () => sidecar?.getWorkspaceUris?.(),
+      open: (id) => sidecar?.ui?.toggleConversation?.(id),
+      async api(path, payload) {
+        if (["/solve", "/verify", "/push-reply"].includes(path) && sidecar?.conversationId && sidecar.agent?.getConversationMetadata) {
+          try {
+            const { response: response2 } = await sidecar.agent.getConversationMetadata(sidecar.conversationId);
+            const meta = response2?.conversationMetadata?.metadata || response2?.conversation_metadata?.metadata;
+            payload.projectId = meta?.projectId || meta?.project_id;
+          } catch {
+          }
+        }
+        const response = await (sidecar?.fetch || fetch)("/api" + path, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const raw = await response.text();
+        let data;
+        try {
+          data = raw ? JSON.parse(raw) : {};
+        } catch {
+          const hint = response.status === 404 ? "\uFF08\u540E\u53F0\u63D2\u4EF6\u8FDB\u7A0B\u5C1A\u672A\u91CD\u8F7D\u65B0\u8DEF\u7531\uFF0C\u8BF7\u5728\u300C\u63D2\u4EF6\u300D\u9875\u91CD\u65B0\u5F00\u5173\u4E00\u6B21\u63D2\u4EF6\uFF09" : "";
+          throw new Error(`HTTP ${response.status}: ${raw.slice(0, 80) || response.statusText}${hint}`);
+        }
+        if (!response.ok || data.error) throw new Error(data.error || response.statusText);
+        return data;
+      }
+    };
+    let dispose = mountPanel(root, host);
+    sidecar?.onWorkspaceChange?.(() => {
+      dispose();
+      dispose = mountPanel(root, host);
+    });
+  }
+  window.addEventListener("error", (event) => {
+    const root = document.querySelector("main");
+    if (root && !root.textContent.trim()) {
+      root.textContent = `PatchPier \u52A0\u8F7D\u5931\u8D25\uFF1A${event.message || "\u672A\u77E5\u811A\u672C\u9519\u8BEF"}`;
     }
-  }, 4500);
-
-  bootstrap();
+  });
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start, { once: true });
+  } else {
+    start();
+  }
 })();

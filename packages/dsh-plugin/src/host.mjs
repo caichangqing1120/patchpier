@@ -1,4 +1,4 @@
-import { createGithubIssuesApi } from '../../core/index.mjs';
+import { createGithubIssuesApi, routes } from '../../core/index.mjs';
 
 export const name = 'github-issues';
 export const inject = ['webServer'];
@@ -46,26 +46,6 @@ function readJsonBody(req) {
 export function apply(ctx) {
   const api = createGithubIssuesApi({ platform: 'dsh' });
 
-  const routes = {
-    '/bootstrap': (data) => api.getBootstrap(data),
-    '/items': (data) => api.listItems(data),
-    '/detail': (data) => api.getDetail(data),
-    '/repos/add': (data) => api.addRepo(data),
-    '/repos/remove': (data) => api.removeRepo(data),
-    '/repos/select': (data) => api.selectRepo(data),
-    '/repos/select-multi': (data) => api.selectRepos(data),
-    '/repos/account': (data) => api.listAccountRepos(data),
-    '/repos/config': (data) => api.updateRepoConfig(data),
-    '/solve': (data) => api.startSolve(data),
-    '/verify': (data) => api.startVerify(data),
-    '/push-reply': (data) => api.triggerPushReply(data),
-    '/direct-reply': (data) => api.directReplyAndClose(data),
-    '/reopen': (data) => api.reopen(data),
-    '/draft': (data) => api.buildDraft(data),
-    '/tasks/record': (data) => api.recordTask(data),
-    '/tasks/cancel': (data) => api.cancelTask(data),
-  };
-
   ctx.effect(() =>
     ctx.webServer.register({
       kind: 'prefix',
@@ -83,7 +63,7 @@ export function apply(ctx) {
           }
           const urlPath = new URL(req.url || '/', 'http://127.0.0.1').pathname;
           const subpath = urlPath.startsWith(API_PREFIX) ? urlPath.slice(API_PREFIX.length) : urlPath;
-          const handler = routes[subpath];
+          const handler = Object.hasOwn(routes, subpath) && api[routes[subpath]];
           if (!handler) {
             sendJson(res, 404, { error: `Unknown route: ${subpath}` });
             return;

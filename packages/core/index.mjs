@@ -1,451 +1,585 @@
-import {
-  checkGhAuth,
-  detectRepoFromPath,
-  findRelatedCommits,
-  getItemDetail,
-  getViewerLogin,
-  inspectLocalRepoGit,
-  listMultiRepoItems,
-  listRepoItems,
-  listUserRepos,
-  normalizeRepoSlug,
-  postReplyAndClose,
-  reopenItem,
-} from './github.mjs';
-import {
-  MOTTY_STYLE_GUIDE,
-  buildMottyReplyDraft,
-  buildPushAndReplyMessage,
-  buildSolvePrompt,
-  buildVerifyPrompt,
-  findUnfilledPlaceholders,
-  inferIssueCategory,
-} from './motty-style.mjs';
+import { createHash, randomUUID } from 'node:crypto';
+import { dirname } from 'node:path';
+import * as gh from './github.mjs';
+import { host } from './github.mjs';
 import { PluginStateStore, makeTaskKey } from './state.mjs';
+import { styleApi, styles, resolveEffectiveReplyStyle, templateFor, buildMottyReplyDraft, buildSolvePrompt,
+  buildPushAndReplyMessage, findUnfilledPlaceholders } from './reply-styles.mjs';
 
-export {
-  MOTTY_STYLE_GUIDE,
-  PluginStateStore,
-  buildMottyReplyDraft,
-  buildPushAndReplyMessage,
-  buildSolvePrompt,
-  buildVerifyPrompt,
-  checkGhAuth,
-  detectRepoFromPath,
-  findRelatedCommits,
-  findUnfilledPlaceholders,
-  getItemDetail,
-  getViewerLogin,
-  inferIssueCategory,
-  inspectLocalRepoGit,
-  listMultiRepoItems,
-  listRepoItems,
-  listUserRepos,
-  makeTaskKey,
-  normalizeRepoSlug,
-  postReplyAndClose,
-  reopenItem,
-};
+export * from './state.mjs';
+export * from './github.mjs';
+export * from './reply-styles.mjs';
 
-/**
- * Create a platform-agnostic JSON API router for both Antigravity Sidecar and DSH Host.
- *
- * Host adapters inject optional `hostHooks`:
- * - `resolveSessionStates(tasks)` -> Map/Record of sessionId -> { running: boolean, exists: boolean }
- * - `startSolveSession({ title, prompt, cwd, repo, kind, number })` -> { sessionId }
- * - `sendSessionMessage({ sessionId, message, cwd, repo, kind, number })` -> { ok: true }
- */
+export function getAllowedActions({ roleMode, repoMeta, item, task, viewer }) {
+  const maintainer = repoMeta?.canPush === true && roleMode !== 'contributor';
+  const pr = item.kind === 'pr';
+  const own = pr && viewer && item.author?.login.toLowerCase() === viewer.toLowerCase();
+  const workflowRole = maintainer ? 'maintainer' : !pr ? 'contributor' : own ? 'author' : 'reviewer';
+  const open = item.state === 'open';
+  const assignees = Array.isArray(item.assignees) ? item.assignees.map(a => a?.login).filter(Boolean) : [];
+  const assignedToMe = !!viewer && assignees.some(login => login.toLowerCase() === viewer.toLowerCase());
+  const assignedToOthers = workflowRole === 'contributor' && !pr && assignees.length > 0 && !assignedToMe;
+  const writable = open && workflowRole !== 'reviewer' && !assignedToOthers;
+  const eligible = writable && !task?.historical && task?.viewer === viewer && task.workflowRole === workflowRole && !!task.sessionId;
+  return { workflowRole, assignedToOthers, comment: !!viewer, close: maintainer && open, mergePr: maintainer && pr && open,
+    reopen: maintainer && item.state === 'closed' && !item.merged, solve: writable, verify: true,
+    push: eligible && task.operation === 'solve' && task.status === 'review',
+    retry: eligible && task.operation === 'push' && task.status === 'failed' };
+}
+
+function reference(input) {
+  const repo = gh.normalizeRepoSlug(input.repo);
+  const kind = input.kind ?? 'issue';
+  const number = Number(input.number);
+  if (!repo || !['issue', 'pr'].includes(kind) || !Number.isSafeInteger(number) || number < 1) throw new Error('无效条目');
+  return { repo, kind, number };
+}
+
+function config(state) {
+  const { repos, selectedRepo, selectedRepos, localPaths, targetVersions, repoConfigs, recentRemoteRepos } = state;
+  return { ok: true, repos, selectedRepo, selectedRepos, localPaths, targetVersions, repoConfigs, recentRemoteRepos: recentRemoteRepos || [], ...styles(state) };
+}
+
+function callback(task) {
+  if (task.platform !== 'codex') return '';
+  const { taskId, runId, repo, kind, number, operation } = task;
+  return `\n阶段结束时通过 ghip_report_stage_done 上报本阶段结果，参数 ${JSON.stringify({ taskId, runId, repo, kind, number, operation })}，附 outcome=succeeded/failed/cancelled/unknown 和实际 prUrl 或 error。不得代替下一阶段授权。`;
+}
+
+async function remoteFacts(task, prUrl) {
+  const item = await gh.getItem(task);
+  const facts = { itemState: item.state };
+  if (task.kind === 'issue' && task.workflowRole !== 'contributor') return { ...facts, status: item.state === 'closed' ? 'closed' : 'unknown' };
+  let number = task.prNumber || (task.kind === 'pr' ? task.number : 0);
+  if (prUrl) {
+    const id = Number(prUrl.split('/').at(-1));
+    if (!Number.isSafeInteger(id) || id <= 0 || prUrl !== `https://${host}/${task.repo}/pull/${id}` || (number && id !== number)) throw new Error('PR 地址不匹配');
+    number = id;
+  }
+  if (!number) {
+    const matches = await gh.findMatchingPulls(task);
+    if (matches.length !== 1) return { ...facts, status: 'unknown', lastError: `精确匹配到 ${matches.length} 个 PR，需核查远端` };
+    number = matches[0].number;
+  }
+  const pr = await gh.getItemDetail({ repo: task.repo, kind: 'pr', number });
+  if (pr.headRepo.toLowerCase() !== (task.headRepo || '').toLowerCase() || pr.headRef !== task.head || pr.baseRef !== task.base ||
+      (task.workflowRole !== 'maintainer' && pr.author.login.toLowerCase() !== task.viewer.toLowerCase())) throw new Error('PR 来源或分支不匹配');
+  const closed = pr.merged || pr.state === 'closed';
+  const submitted = task.workflowRole === 'contributor' || (task.workflowRole === 'author' && pr.headSha !== task.originalHeadSha);
+  return { ...facts, prNumber: number, prUrl: pr.url, headSha: pr.headSha, prState: pr.state, reviewDecision: pr.reviewDecision,
+    status: closed ? 'closed' : submitted ? 'pr_submitted' : 'unknown', lastError: pr.warnings.join('；') };
+}
+
+function directBusy(record) {
+  if (!record?.busy) return false;
+  if (!Number.isSafeInteger(record.pid) || record.pid <= 0) return true;
+  try {
+    process.kill(record.pid, 0);
+    return true;
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+}
+
+function sameTarget(entry, target, targetHost) {
+  return entry && (entry.host || 'github.com') === targetHost &&
+    (entry.viewer || '').toLowerCase() === (target.viewer || '').toLowerCase() &&
+    (entry.repo || '').toLowerCase() === (target.repo || '').toLowerCase() &&
+    entry.kind === target.kind && Number(entry.number) === Number(target.number);
+}
+
+function assertNoCrossPlatformConflict(state, target, targetHost, currentKey) {
+  for (const [id, record] of Object.entries(state.directReplies || {})) {
+    if (!directBusy(record)) continue;
+    const parts = id.split(':');
+    const recTarget = { host: parts[1], viewer: parts[2], repo: parts[3], kind: parts[4], number: Number(parts[5]) };
+    if (sameTarget(recTarget, target, targetHost)) throw new Error('已有动作进行中');
+  }
+  for (const [id, existing] of Object.entries(state.tasks || {})) {
+    if (id === currentKey || existing?.historical) continue;
+    if (sameTarget(existing, target, targetHost) && ['dispatching', 'running', 'pushing'].includes(existing.status)) {
+      throw new Error('其他端已有动作进行中');
+    }
+  }
+}
+
 export function createGithubIssuesApi({ platform = 'agy', store = new PluginStateStore(), hostHooks = {} } = {}) {
-  async function syncTaskStates(repos, kind, items) {
-    const tasks = store.getTasksForRepos(platform, repos, kind);
-    const entries = Object.entries(tasks);
-    if (entries.length === 0) return tasks;
+  const key = task => makeTaskKey(platform, task.repo, task.kind, task.number, task.viewer, host);
+  async function identity(input = {}, { fresh = true } = {}) {
+    const auth = await gh.checkGhAuth(fresh);
+    const viewer = auth.login;
+    const accounts = store.load().repoMetaCache[host];
+    if (accounts && (!viewer || Object.keys(accounts).some(login => login !== viewer))) {
+      store.update(state => { delete state.repoMetaCache[host]; });
+    }
+    if (!viewer) throw new Error(auth.error || 'GitHub 未登录');
+    if (input.viewer && input.viewer !== viewer) throw new Error('账号已切换，请刷新');
+    return viewer;
+  }
 
-    const itemByKey = new Map((items || []).map((it) => [`${it.repo}#${it.number}`, it]));
-    let liveMap = {};
-    if (typeof hostHooks.resolveSessionStates === 'function') {
+  function current(state, input, viewer) {
+    const task = Object.values(state.tasks).find(entry => entry.taskId === input.taskId && entry.platform === platform && entry.viewer === viewer && entry.host === host);
+    if (!task || task.historical || !input.runId || task.runId !== input.runId || task.status === 'cancelled' ||
+        (input.sessionId && (task.sessionId || task.reportedSession) && input.sessionId !== (task.sessionId || task.reportedSession))) throw new Error('任务、会话或运行标识无效或过期');
+    return task;
+  }
+
+  function change(input, viewer, mutator) {
+    let task;
+    store.update(state => {
+      task = current(state, input, viewer);
+      mutator(task, state);
+      task.updatedAt = new Date().toISOString();
+    });
+    return { ok: true, task };
+  }
+
+  async function inspect(input, full = true, { fresh = true } = {}) {
+    const ref = reference(input);
+    const viewer = await identity(input, { fresh });
+    const [item, repoMeta] = await Promise.all([full ? gh.getItemDetail(ref) : gh.getItem(ref), gh.repoMetadata(ref.repo, viewer, store, fresh)]);
+    const state = store.load();
+    const task = state.tasks[key({ ...ref, viewer })];
+    const roleMode = state.repoConfigs[ref.repo]?.roleMode;
+    const allowedActions = getAllowedActions({ roleMode, repoMeta, item, task, viewer });
+    return { ...ref, state, viewer, item, task, allowedActions, repoMeta };
+  }
+
+  async function detailFor(input, { fresh = false } = {}) {
+    const { state, item, repo, kind, number, viewer, task, allowedActions, repoMeta } = await inspect(input, true, { fresh });
+    const hit = await gh.detectRepoFromPath(state.localPaths[repo], viewer, store);
+    const binding = hit?.repo?.toLowerCase() === repo.toLowerCase() ? hit : null;
+    const localPath = binding?.localPath || '';
+    const [gitInfo, relatedCommits] = await Promise.all([gh.inspectLocalRepoGit(localPath), gh.findRelatedCommits(localPath, number)]);
+    const targetVersion = input.targetVersion ?? input.nextVersion ?? state.targetVersions[repo] ?? '';
+    const matchedSha = input.shortSha || (item.merged && item.mergeSha.slice(0, 8)) || relatedCommits[0]?.sha || '';
+    const style = resolveEffectiveReplyStyle(state, repo, input.overrideStyleId);
+    const suggestedTemplate = templateFor(item, input.template);
+    const workflowRole = allowedActions.workflowRole;
+    const direct = state.directReplies?.[key({ repo, kind, number, viewer })];
+    const pendingDirect = direct && !direct.done && !directBusy(direct) && workflowRole === 'maintainer'
+      ? { mergePr: direct.mergePr, close: direct.close, body: direct.body, mergeMethod: direct.mergeMethod } : null;
+    const replyDraft = buildMottyReplyDraft({ ...input, style, item, workflowRole, shortSha: matchedSha, targetVersion, template: suggestedTemplate });
+    return { ...config(state), repo, kind, number, viewer, task, allowedActions, pendingDirect, workflowRole, binding, localPath, gitInfo,
+      relatedCommits, matchedSha, verifiedByCode: false, detail: item, targetVersion, suggestedTemplate, replyDraft, style, base: item.baseRef || repoMeta.defaultBranch };
+  }
+
+  async function prepare(input, operation) {
+    let data = await detailFor(input, { fresh: false });
+    if (operation === 'solve' && !data.localPath && !data.localPaths?.[data.repo]) {
+      const extraRoots = Object.values(data.localPaths || {}).filter(Boolean).map(p => dirname(p));
+      const found = await gh.findLocalReposForSlug({
+        repo: data.repo,
+        viewer: data.viewer,
+        store,
+        workspacePaths: input.workspacePaths || (input.workspacePath ? [input.workspacePath] : []),
+        extraRoots,
+      });
+      if (found.length === 1) {
+        store.setRepoConfig(data.repo, { localPath: found[0].localPath, forkRepo: found[0].forkRepo || undefined });
+        data = await detailFor(input, { fresh: false });
+      }
+    }
+    const { localPath, repo, viewer, base, detail, gitInfo, workflowRole, binding } = data;
+    if (operation === 'solve') {
+      if (data.allowedActions.assignedToOthers) {
+        const who = (detail.assignees || []).map(a => `@${a.login}`).join(', ');
+        throw new Error(`该 Issue 已指派给 ${who}，不能参与贡献`);
+      }
+      if (!data.allowedActions.solve) throw new Error('仅允许只读审阅');
+      if (!localPath) throw new Error('请先在配置中绑定匹配的本地目录');
+      if (workflowRole === 'contributor' && gitInfo.dirty) throw new Error('目录有未提交改动，已暂停，不自动清理');
+      if (workflowRole !== 'contributor' && (!gitInfo.branch || gitInfo.branch === 'HEAD')) {
+        throw new Error('本地目录当前处于游离 HEAD（未在分支上），请先切换分支');
+      }
+      if (workflowRole === 'author' && (binding.forkRepo?.toLowerCase() !== detail.headRepo?.toLowerCase() || gitInfo.branch !== detail.headRef || !binding.forkRepo)) throw new Error('需要本人原 Fork 和 PR 分支');
+      if (workflowRole === 'maintainer' && binding.origin.toLowerCase() !== repo.toLowerCase()) throw new Error('维护者推送目标不匹配');
+    }
+    const guides = operation === 'verify' || workflowRole === 'reviewer'
+      ? []
+      : await gh.discoverContributionGuides({ localPath, repo, ref: base, viewer });
+    const prompt = buildSolvePrompt({ ...data, operation, guides });
+    return { ...data, prompt, title: `${operation === 'verify' ? '核查 ' : ''}#${detail.number} ${detail.title}`.slice(0, 100) };
+  }
+
+  async function confirmDispatch(input) {
+    const viewer = await identity(input);
+    return change(input, viewer, task => {
+      if (typeof input.delivered !== 'boolean') throw new Error('缺少投递结果');
+      if (task.delivered !== undefined && task.delivered !== input.delivered) throw new Error('投递回执冲突');
+      if (input.delivered && input.sessionId) task.sessionId = input.sessionId;
+      if (task.outcome || !['dispatching', 'pushing'].includes(task.status)) return;
+      task.delivered = input.delivered;
+      if (input.delivered) task.status = task.operation === 'push' ? 'pushing' : 'running';
+      else Object.assign(task, { status: 'failed', lastError: input.error || '投递失败' });
+    });
+  }
+
+  async function deliver(task, prepared, projectId) {
+    const push = task.operation === 'push';
+    const hook = push ? hostHooks.sendSessionMessage : hostHooks.startSolveSession;
+    const payload = { ...prepared, task, sessionId: task.sessionId, cwd: task.localPath, projectId };
+    if (!hook) return { ...payload, ok: true, clientManaged: true };
+    let response;
+    try {
+      response = await hook(payload);
+      if (response?.ok === false || (!push && !response?.sessionId)) throw new Error('宿主未确认会话');
+    } catch (error) {
+      await confirmDispatch({ ...task, delivered: false, error: error.message });
+      throw error;
+    }
+    const sessionId = task.sessionId || response.sessionId;
+    const ack = await confirmDispatch({ ...task, delivered: true, sessionId });
+    return { ...payload, ...ack, sessionId, clientManaged: false };
+  }
+
+  async function start(input, operation) {
+    const prepared = await prepare(input, operation);
+    if (input.preview) return { ...prepared, preview: true };
+    const { repo, kind, number, viewer, workflowRole, localPath, binding, gitInfo, title, detail, targetVersion, base } = prepared;
+    const task = { platform, host, repo, kind, number, viewer, workflowRole, operation, title, localPath, binding,
+      taskId: randomUUID(), runId: randomUUID(), sessionId: '', status: 'dispatching', branch: gitInfo.branch,
+      targetVersion, versionSource: 'explicit', evidence: {}, lastError: '', base, head: detail.headRef, headRepo: detail.headRepo,
+      headSha: detail.headSha, originalHeadSha: detail.headSha, prNumber: kind === 'pr' ? number : null, prUrl: kind === 'pr' ? detail.url : '',
+      createdAt: new Date().toISOString() };
+    store.update(state => {
+      const id = key(task);
+      const previous = state.tasks[id];
+      assertNoCrossPlatformConflict(state, task, host, id);
+      if (!previous?.historical && (['dispatching', 'running', 'pushing'].includes(previous?.status) ||
+        (previous?.operation === 'push' && ['unknown', 'pr_submitted'].includes(previous.status)))) throw new Error('任务正在执行或需要核查远端');
+      state.tasks[id] = task;
+    });
+    return deliver(task, { ...prepared, prompt: prepared.prompt + callback(task) }, input.projectId);
+  }
+
+  async function reportStageResult(input) {
+    const viewer = await identity(input);
+    const task = current(store.load(), input, viewer);
+    const { outcome, operation, stage, prUrl } = input;
+    const push = operation === 'push';
+    if (operation !== task.operation || input.kind !== task.kind || input.repo !== task.repo || Number(input.number) !== task.number ||
+        !['succeeded', 'failed', 'cancelled', 'unknown'].includes(outcome) || (!push && prUrl) ||
+        (stage && !(push ? ['pr_submitted', 'closed'] : ['review']).includes(stage))) throw new Error('条目或阶段不匹配');
+    const signature = JSON.stringify([outcome, stage, prUrl, input.error]);
+    function duplicate(entry) {
+      if (!entry.outcome) return false;
+      if (entry.signature !== signature) throw new Error('与已记录的结果冲突');
+      return true;
+    }
+    if (duplicate(task)) return { ok: true, task };
+    let patch = { status: outcome, lastError: input.error || '' };
+    if (push && outcome !== 'cancelled') {
+      const facts = await remoteFacts(task, prUrl);
+      if (facts.status !== 'unknown' || outcome !== 'failed' || task.workflowRole === 'contributor') patch = { ...patch, ...facts };
+    } else if (outcome === 'succeeded') {
+      patch.status = 'review';
+      if (task.workflowRole === 'contributor' && operation === 'solve') {
+        const info = await gh.inspectLocalRepoGit(task.localPath);
+        if (!info.branch || info.branch === 'HEAD' || info.branch === task.base) throw new Error('请确认独立贡献分支');
+        patch.branch = info.branch;
+      }
+    }
+    return change(input, viewer, entry => {
+      if (duplicate(entry)) return;
+      if (!['dispatching', 'running', 'pushing', 'unknown'].includes(entry.status)) throw new Error('任务阶段已结束');
+      if (input.sessionId) entry.reportedSession = input.sessionId;
+      Object.assign(entry, patch, { outcome, signature });
+      if (push) Object.assign(entry.evidence, patch);
+    });
+  }
+
+  async function triggerPushReply(input) {
+    const viewer = await identity(input);
+    const state = store.load();
+    const task = current(state, input, viewer);
+    const ref = reference(input);
+    if (key({ ...ref, viewer }) !== key(task) || !task.sessionId || !task.localPath) throw new Error('请确认原会话及目录');
+    const { repo, kind, number, workflowRole, branch, localPath } = task;
+    const retry = input.retry === true;
+    const { item, allowedActions, repoMeta } = await inspect(input, false);
+    if (!allowedActions[retry ? 'retry' : 'push']) throw new Error('未获推送授权或任务不在待审阅状态');
+    if (hostHooks.resolveSessionStates) {
+      const live = (await hostHooks.resolveSessionStates([task]))[task.sessionId];
+      if (!live || live.exists === false || ['error', 'missing'].includes(live.state)) throw new Error('无法确认原会话');
+    }
+    const binding = await gh.detectRepoFromPath(state.localPaths[repo], viewer);
+    if (!binding || JSON.stringify(binding) !== JSON.stringify(task.binding)) throw new Error('工作目录或远端已变更');
+    const info = await gh.inspectLocalRepoGit(localPath);
+    if (!branch || branch === 'HEAD' || branch !== info.branch) throw new Error('工作分支不匹配');
+    if (kind === 'pr' && (item.headRepo !== task.headRepo || item.headRef !== task.head || item.headSha !== task.headSha || item.baseRef !== task.base)) throw new Error('PR head 或 base 已变更');
+    const config = state.repoConfigs[repo];
+    const contribute = workflowRole === 'contributor';
+    const author = workflowRole === 'author';
+    let forkRepo = binding.forkRepo || config.forkRepo;
+    if (contribute || author) {
+      if (config.forkRepo && binding.forkRepo && config.forkRepo !== binding.forkRepo) throw new Error('Fork 配置不匹配');
+      if (forkRepo) {
+        const fork = await gh.repoMetadata(forkRepo, viewer, store, true);
+        if (!fork.isFork || !fork.canPush || fork.parentRepo.toLowerCase() !== repo.toLowerCase() || forkRepo.split('/')[0].toLowerCase() !== viewer.toLowerCase()) throw new Error('非本人 Fork');
+      }
+      if (contribute && (branch === task.base || repoMeta.defaultBranch !== task.base)) throw new Error('请核对贡献分支与上游基线');
+    } else forkRepo = '';
+    const baseline = author ? item.headSha : `refs/remotes/${binding.upstream ? 'upstream' : 'origin'}/${task.base}`;
+    const commits = await gh.checkIdentity(localPath, viewer, baseline);
+    const evidence = { ...task.evidence, commits, localHead: info.shortSha, statusShort: info.statusShort };
+    if (retry) {
+      const facts = await remoteFacts(task);
+      if (facts.status !== 'unknown') return change(input, viewer, entry => Object.assign(entry, facts));
+      const detail = await gh.getItemDetail(task);
+      if (detail.warnings.length) throw new Error(detail.warnings.join('；'));
+      evidence.remote = facts;
+      const target = forkRepo || repo;
       try {
-        liveMap = (await hostHooks.resolveSessionStates(entries.map(([, t]) => t))) || {};
-      } catch {
-        liveMap = {};
+        const remote = await gh.runGhJson(['api', `repos/${target}/commits/${encodeURIComponent(branch)}`]);
+        evidence.remoteHead = remote.sha;
+      } catch (error) {
+        if (!/HTTP 404\b/.test(error.message)) throw error;
+        evidence.remoteHead = '未找到远端分支';
       }
+      evidence.existingReplies = detail.comments.filter(comment => comment.author === viewer);
     }
+    const headRepo = contribute ? forkRepo || `${viewer}/${repo.split('/')[1]}` : task.headRepo;
+    const head = contribute ? branch : task.head;
+    if (contribute && (await gh.findMatchingPulls({ repo, forkRepo: headRepo, branch, base: task.base })).length) {
+      const facts = await remoteFacts({ ...task, headRepo, head, forkRepo: headRepo });
+      return change(input, viewer, entry => Object.assign(entry, facts, { headRepo, head, forkRepo: headRepo, operation: 'push' }));
+    }
+    const style = resolveEffectiveReplyStyle(state, repo, input.overrideStyleId);
+    const targetVersion = input.targetVersion ?? state.targetVersions[repo] ?? '';
+    const forkRemote = (contribute || author) && binding.forkRepo?.toLowerCase() === (forkRepo || '').toLowerCase() ? (binding.forkRemote || '') : '';
+    const message = buildPushAndReplyMessage({ ...task, evidence, forkRepo, forkRemote, style, targetVersion, extraNote: input.extraNote });
+    if (input.preview) return { ok: true, message, preview: true };
+    const claimed = change(input, viewer, (entry, latest) => {
+      assertNoCrossPlatformConflict(latest, entry, host, key(entry));
+      if (entry.status !== task.status || latest.localPaths[repo] !== state.localPaths[repo] ||
+          JSON.stringify(latest.repoConfigs[repo]) !== JSON.stringify(config)) throw new Error('任务或配置已变更，请刷新');
+      Object.assign(entry, { status: 'pushing', operation: 'push', runId: randomUUID(), evidence, lastError: '', targetVersion,
+        headRepo, head, forkRepo: contribute ? headRepo : forkRepo, delivered: undefined, outcome: undefined, signature: undefined });
+    }).task;
+    return deliver(claimed, { ...ref, message: message + callback(claimed) }, input.projectId);
+  }
 
-    const nextTasks = {};
-    for (const [key, task] of entries) {
-      let updated = { ...task };
-      const ghItem = itemByKey.get(key);
-      const live = task.sessionId ? liveMap[task.sessionId] : null;
-
-      if (ghItem && (ghItem.state === 'closed' || ghItem.state === 'merged')) {
-        if (updated.status === 'pushing' || updated.status === 'review' || updated.status === 'running') {
-          updated = store.upsertTask(platform, task.repo, kind, Number(task.number), { status: 'closed' });
+  async function syncTaskStates(repos, kind, viewer, listedItems = []) {
+    const tasks = store.getTasksForRepos(platform, repos, kind, viewer, host);
+    const active = Object.values(tasks).filter(task => !task.historical && ['running', 'pushing'].includes(task.status));
+    const live = active.length && hostHooks.resolveSessionStates ? await hostHooks.resolveSessionStates(active) : {};
+    const listedByKey = new Map((listedItems || []).map(it => [`${it.repo}#${it.number}`, it]));
+    const paths = new Map();
+    for (const [id, task] of Object.entries(tasks)) {
+      if (task.historical || ['cancelled', 'closed'].includes(task.status)) continue;
+      const session = live?.[task.sessionId];
+      const stopped = session?.state === 'stopped' || (!session?.state && session?.exists && session.running === false);
+      let patch = {};
+      try {
+        if (task.operation === 'push' && ['unknown', 'pr_submitted', 'pushing', 'failed'].includes(task.status)) {
+          const facts = await remoteFacts(task);
+          if (facts.status !== 'unknown' || stopped || task.status === 'unknown' || session?.state === 'missing') patch = facts;
+        } else if (['running', 'review'].includes(task.status)) {
+          const item = listedByKey.get(id) || await gh.getItem(task);
+          if (item.state !== 'open') patch.status = 'closed';
+          else if (task.status === 'running' && stopped) {
+            tasks[id] = (await reportStageResult({ ...task, outcome: 'succeeded', stage: 'review' })).task;
+            continue;
+          } else if (session?.state === 'missing') patch = { status: 'unknown', lastError: '原会话不存在' };
         }
-      } else if (live) {
-        if (live.running && updated.status !== 'pushing') {
-          if (updated.status !== 'running') {
-            updated = store.upsertTask(platform, task.repo, kind, Number(task.number), { status: 'running' });
-          }
-        } else if (!live.running && updated.status === 'running') {
-          updated = store.upsertTask(platform, task.repo, kind, Number(task.number), { status: 'review' });
-        } else if (!live.running && updated.status === 'pushing') {
-          updated = store.upsertTask(platform, task.repo, kind, Number(task.number), { status: 'review' });
+        if (task.status === 'review' && task.localPath && !patch.status) {
+          if (!paths.has(task.localPath)) paths.set(task.localPath, await gh.inspectLocalRepoGit(task.localPath));
+          const info = paths.get(task.localPath);
+          patch = { currentBranch: info.branch, statusShort: info.statusShort };
         }
+      } catch (error) {
+        patch = { lastError: error.message };
+        if (stopped && task.status === 'pushing') patch.status = 'unknown';
       }
-      nextTasks[key] = updated;
+      if (Object.keys(patch).length) tasks[id] = change(task, viewer, entry => {
+        if (entry.status === task.status) Object.assign(entry, patch);
+      }).task;
     }
-    return nextTasks;
+    return tasks;
+  }
+
+  async function directReplyAndClose(input) {
+    const { body, close = true, mergePr = false, mergeMethod = 'squash' } = input;
+    if (findUnfilledPlaceholders(body).length) throw new Error('回复仍包含未填写的模板占位符');
+    if (!body?.trim() || typeof close !== 'boolean' || typeof mergePr !== 'boolean' || (close && mergePr) ||
+        !['merge', 'squash', 'rebase'].includes(mergeMethod)) throw new Error('回复内容或动作组合无效');
+    const { item, allowedActions, viewer, repo, kind, number } = await inspect(input, false);
+    const id = key({ ...item, viewer });
+    const hash = createHash('sha256').update(JSON.stringify([body.trim(), close, mergePr, mergeMethod])).digest('hex');
+    let evidence;
+    store.update(state => {
+      const records = state.directReplies ??= {};
+      const previous = records[id];
+      assertNoCrossPlatformConflict(state, { ...item, viewer }, host, '');
+      if (directBusy(previous) || ['pushing', 'dispatching', 'running'].includes(state.tasks[id]?.status)) throw new Error('已有动作进行中');
+      const resume = previous?.hash === hash && !previous.done;
+      if ((close && !allowedActions.close && !(resume && item.state === 'closed' && allowedActions.reopen)) ||
+          (mergePr && !allowedActions.mergePr && !(resume && item.merged && allowedActions.workflowRole === 'maintainer'))) throw new Error('没有该动作的权限');
+      evidence = resume ? previous.evidence : {};
+      records[id] = { hash, evidence, busy: true, pid: process.pid, mergePr, close, mergeMethod, body };
+    });
+    const checkpoint = progress => store.update(state => { state.directReplies[id].evidence = progress; });
+    try {
+      const response = await gh.postReplyAndClose({ repo, kind, number, body, close, mergePr, mergeMethod, viewer, item, checkpoint, evidence });
+      const state = store.update(data => {
+        Object.assign(data.directReplies[id], { busy: false, done: true });
+        delete data.directReplies[id].body;
+        const previous = data.tasks[id];
+        const task = previous?.sessionId && !previous.historical && previous.status !== 'closed' ? previous : {
+          repo, kind, number, platform, host, viewer, taskId: randomUUID(), runId: randomUUID(), status: 'idle', evidence: {},
+        };
+        task.lastReplyUrl = response.commentUrl;
+        task.evidence.direct = evidence;
+        if (close || mergePr) task.status = 'closed';
+        data.tasks[id] = task;
+      });
+      return { ...response, task: state.tasks[id] };
+    } catch (error) {
+      store.update(state => Object.assign(state.directReplies[id], { busy: false, lastError: error.message }));
+      throw error;
+    }
   }
 
   return {
-    store,
-
-    async getBootstrap({ workspacePaths = [], forceRefreshRepos = false } = {}) {
-      const [auth, accountRepos] = await Promise.all([
-        checkGhAuth(),
-        listUserRepos({ force: forceRefreshRepos }),
-      ]);
-      let state = store.load();
+    store, ...styleApi(store), confirmDispatch, reportStageResult, triggerPushReply, directReplyAndClose,
+    async getBootstrap({ workspacePaths = [] } = {}) {
+      const auth = await gh.checkGhAuth(true);
+      if (!auth.ok || !auth.login) {
+        const state = store.load();
+        return { ...config(state), platform, host, viewer: '', auth, detected: null, accountRepos: [] };
+      }
+      const viewer = await identity({}, { fresh: false });
+      const accountRepos = await gh.listUserRepos({ store, viewer, force: false });
       let detected = null;
-
-      for (const wp of workspacePaths) {
-        const hit = await detectRepoFromPath(wp);
-        if (hit) {
-          detected = hit;
-          state = store.addRepo(hit.repo, { localPath: hit.localPath, select: state.selectedRepos.length === 0 });
-          break;
+      for (const path of workspacePaths) {
+        detected = await gh.detectRepoFromPath(path, viewer, store);
+        if (!detected) continue;
+        store.addRepo(detected.repo, { ...detected, select: false });
+        break;
+      }
+      const state = store.load();
+      return { ...config(state), platform, host, viewer, auth: { ok: true, login: viewer }, detected, accountRepos };
+    },
+    async listAccountRepos({ force = true } = {}) { return { ok: true, accountRepos: await gh.listUserRepos({ store, viewer: await identity({}, { fresh: true }), force }) }; },
+    async searchRepos({ query = '', perPage = 8 } = {}) {
+      await identity({}, { fresh: false });
+      const items = await gh.searchRepositories({ query, perPage });
+      const state = items.length ? store.rememberRemoteRepos(items) : store.load();
+      return { ok: true, query: String(query || '').trim(), items, recentRemoteRepos: state.recentRemoteRepos || [] };
+    },
+    async proxyImage({ url } = {}) {
+      return gh.fetchGitHubImage(url);
+    },
+    async locateLocalRepo({ repo, workspacePaths = [] } = {}) {
+      const slug = gh.normalizeRepoSlug(repo);
+      if (!slug) throw new Error(`无效仓库：${repo}`);
+      const viewer = await identity({}, { fresh: false });
+      const state = store.load();
+      const extraRoots = Object.values(state.localPaths || {}).filter(Boolean).map(p => dirname(p));
+      const [rawMatches, accountFork] = await Promise.all([
+        gh.findLocalReposForSlug({ repo: slug, viewer, store, workspacePaths, extraRoots }),
+        gh.findUserForkForRepo(slug, viewer, store).catch(() => ''),
+      ]);
+      const matches = rawMatches.map(m => ({ ...m, forkRepo: m.forkRepo || accountFork || '' }));
+      const forkRepo = matches.find(m => m.forkRepo)?.forkRepo || accountFork || '';
+      return { ok: true, repo: slug, matches, forkRepo };
+    },
+    async listItems(input = {}) {
+      const viewer = await identity({}, { fresh: false });
+      const state = store.load();
+      const repos = input.repos ?? (input.repo ? [input.repo] : state.selectedRepos);
+      const kind = input.kind || 'issue';
+      const data = await gh.listMultiRepoItems({ ...input, viewer, repos, kind });
+      const tasks = await syncTaskStates(data.repos, kind, viewer, data.items);
+      const meta = {};
+      const errors = [...(data.errors || [])];
+      const settled = await Promise.allSettled(data.repos.map(async repo => [repo, await gh.repoMetadata(repo, viewer, store)]));
+      for (let i = 0; i < settled.length; i++) {
+        if (settled[i].status === 'fulfilled') {
+          const [repo, info] = settled[i].value;
+          meta[repo] = info;
+        } else {
+          const repo = data.repos[i];
+          meta[repo] = { permissions: {}, canPush: false, isFork: false, parentRepo: '', defaultBranch: '' };
+          if (!errors.some(e => e.repo === repo)) errors.push({ repo, error: settled[i].reason?.message || 'metadata failed' });
         }
       }
-
-      const selectedRepos = state.selectedRepos.length > 0
-        ? state.selectedRepos
-        : (state.repos[0] ? [state.repos[0]] : (accountRepos[0]?.repo ? [accountRepos[0].repo] : []));
-      const activeRepo = selectedRepos[0] || '';
-      const localPath = activeRepo ? state.localPaths[activeRepo] || '' : '';
-      const gitInfo = localPath ? await inspectLocalRepoGit(localPath) : { available: false };
-
-      return {
-        ok: true,
-        platform,
-        auth,
-        detected,
-        repos: state.repos,
-        accountRepos,
-        selectedRepo: activeRepo,
-        selectedRepos,
-        localPaths: state.localPaths,
-        targetVersions: state.targetVersions,
-        gitInfo,
-      };
-    },
-
-    async listAccountRepos({ force = true } = {}) {
-      const accountRepos = await listUserRepos({ force });
-      return { ok: true, accountRepos };
-    },
-
-    async listItems({ repos, repo, kind = 'issue', filter = 'open', search = '', perPage = 40 }) {
-      const state = store.load();
-      let targetRepos = [];
-      if (Array.isArray(repos)) {
-        targetRepos = repos.map(normalizeRepoSlug).filter(Boolean);
-      } else if (repo) {
-        const one = normalizeRepoSlug(repo);
-        if (one) targetRepos = [one];
-      } else {
-        targetRepos = state.selectedRepos.length > 0 ? state.selectedRepos : (state.repos[0] ? [state.repos[0]] : []);
+      for (const item of data.items) {
+        const roleMode = state.repoConfigs[item.repo]?.roleMode;
+        item.allowedActions = getAllowedActions({ roleMode, repoMeta: meta[item.repo], item, task: tasks[`${item.repo}#${item.number}`], viewer });
       }
-
-      if (targetRepos.length === 0) {
-        return {
-          ok: true,
-          repo: '',
-          repos: [],
-          kind,
-          filter,
-          viewer: await getViewerLogin(),
-          items: [],
-          tasks: {},
-          errors: [],
-          gitInfo: { available: false },
-        };
-      }
-
-      const data = await listMultiRepoItems({ repos: targetRepos, kind, filter, search, perPage });
-      const tasks = await syncTaskStates(targetRepos, kind, data.items);
-      const primaryRepo = targetRepos[0] || '';
-      const localPath = state.localPaths[primaryRepo] || '';
-      const gitInfo = localPath ? await inspectLocalRepoGit(localPath) : { available: false };
-      return {
-        ok: true,
-        repo: primaryRepo,
-        ...data,
-        tasks,
-        localPath,
-        targetVersion: state.targetVersions[primaryRepo] || gitInfo.nextVersion || '',
-        gitInfo,
-      };
+      return { ...data, ...config(state), queriedRepos: data.repos, errors, repo: data.repos[0] || '', meta, tasks, host };
     },
-
-    async getDetail({ repo, kind = 'issue', number }) {
-      const state = store.load();
-      const slug = normalizeRepoSlug(repo);
-      const detail = await getItemDetail({ repo: slug, kind, number });
-      const localPath = state.localPaths[slug] || '';
-      const [gitInfo, relatedCommits] = localPath
-        ? await Promise.all([inspectLocalRepoGit(localPath), findRelatedCommits(localPath, number)])
-        : [{ available: false }, []];
-      const targetVersion = state.targetVersions[slug] || gitInfo.nextVersion || '';
-      const task = store.getTask(platform, slug, kind, number);
-      const suggestedTemplate = inferIssueCategory(detail);
-      const matchedSha = relatedCommits[0]?.sha || '';
-      const replyDraft = buildMottyReplyDraft({
-        item: detail,
-        template: suggestedTemplate,
-        shortSha: matchedSha || '<commit>',
-        nextVersion: targetVersion,
-      });
-      return {
-        ok: true,
-        detail,
-        task,
-        localPath,
-        gitInfo,
-        relatedCommits,
-        matchedSha,
-        verifiedByCode: false,
-        targetVersion,
-        suggestedTemplate,
-        replyDraft,
-      };
-    },
-
-    async addRepo({ repo, localPath = '' }) {
-      const state = store.addRepo(repo, { localPath, select: true });
-      return {
-        ok: true,
-        repos: state.repos,
-        selectedRepo: state.selectedRepo,
-        selectedRepos: state.selectedRepos,
-        localPaths: state.localPaths,
-      };
-    },
-
-    async removeRepo({ repo }) {
-      const state = store.removeRepo(repo);
-      return {
-        ok: true,
-        repos: state.repos,
-        selectedRepo: state.selectedRepo,
-        selectedRepos: state.selectedRepos,
-      };
-    },
-
-    async selectRepo({ repo, repos }) {
-      const state = Array.isArray(repos) ? store.selectRepos(repos) : store.selectRepo(repo);
-      return {
-        ok: true,
-        repos: state.repos,
-        selectedRepo: state.selectedRepo,
-        selectedRepos: state.selectedRepos,
-      };
-    },
-
-    async selectRepos({ repos }) {
-      const state = store.selectRepos(repos);
-      return {
-        ok: true,
-        repos: state.repos,
-        selectedRepo: state.selectedRepo,
-        selectedRepos: state.selectedRepos,
-      };
-    },
-
-    async updateRepoConfig({ repo, localPath, targetVersion }) {
-      const state = store.setRepoConfig(repo, { localPath, targetVersion });
-      return { ok: true, localPaths: state.localPaths, targetVersions: state.targetVersions };
-    },
-
-    async prepareSolve({ repo, kind = 'issue', number, workspacePath = '' }) {
-      const state = store.load();
-      const slug = normalizeRepoSlug(repo);
-      const detail = await getItemDetail({ repo: slug, kind, number });
-      const localPath = state.localPaths[slug] || workspacePath || '';
-      const gitInfo = localPath ? await inspectLocalRepoGit(localPath) : { available: false };
-      const targetVersion = state.targetVersions[slug] || gitInfo.nextVersion || '';
-      const prompt = buildSolvePrompt({ repo: slug, detail, localPath, gitInfo, targetVersion });
-      const title = `#${detail.number} ${detail.title}`.slice(0, 100);
-      return {
-        ok: true,
-        repo: slug,
-        kind,
-        number: detail.number,
-        title,
-        prompt,
-        localPath,
-        targetVersion,
-        detail,
-      };
-    },
-
-    async startSolve({ repo, kind = 'issue', number, workspacePath = '', projectId = '' }) {
-      const prepared = await this.prepareSolve({ repo, kind, number, workspacePath });
-      if (typeof hostHooks.startSolveSession !== 'function') {
-        // Client-driven host (e.g. DSH browser side creates the session via ctx.sessions.create)
-        return { ...prepared, clientManaged: true };
-      }
-      const created = await hostHooks.startSolveSession({
-        title: prepared.title,
-        prompt: prepared.prompt,
-        cwd: prepared.localPath,
-        projectId,
-        repo: prepared.repo,
-        kind: prepared.kind,
-        number: prepared.number,
-      });
-      const task = store.upsertTask(platform, prepared.repo, prepared.kind, prepared.number, {
-        status: 'running',
-        sessionId: created.sessionId,
-        title: prepared.title,
-        localPath: prepared.localPath,
-        targetVersion: prepared.targetVersion,
-      });
-      return { ok: true, task, sessionId: created.sessionId, title: prepared.title };
-    },
-
-    async recordTask({ repo, kind = 'issue', number, status, sessionId, title, localPath, targetVersion }) {
-      const patch = {};
-      if (status !== undefined) patch.status = status;
-      if (sessionId !== undefined) patch.sessionId = sessionId;
-      if (title !== undefined) patch.title = title;
-      if (localPath !== undefined) patch.localPath = localPath;
-      if (targetVersion !== undefined) patch.targetVersion = targetVersion;
-      const task = store.upsertTask(platform, repo, kind, number, patch);
-      return { ok: true, task };
-    },
-
-    async cancelTask({ repo, kind = 'issue', number }) {
-      const removed = store.deleteTask(platform, repo, kind, number);
-      return { ok: true, removed, banner: '已取消会话' };
-    },
-
-    async triggerPushReply({ repo, kind = 'issue', number, extraNote = '', projectId = '' }) {
-      const state = store.load();
-      const slug = normalizeRepoSlug(repo);
-      const task = store.getTask(platform, slug, kind, number);
-      if (!task?.sessionId) {
-        throw new Error('该条目尚未关联会话，请先点击「解决」或使用「直接回复并关闭」。');
-      }
-      const localPath = task.localPath || state.localPaths[slug] || '';
-      const gitInfo = localPath ? await inspectLocalRepoGit(localPath) : { available: false };
-      const targetVersion = task.targetVersion || state.targetVersions[slug] || gitInfo.nextVersion || '';
-      const message = buildPushAndReplyMessage({ repo: slug, kind, number, targetVersion, extraNote });
-
-      if (typeof hostHooks.sendSessionMessage === 'function') {
-        await hostHooks.sendSessionMessage({
-          sessionId: task.sessionId,
-          message,
-          projectId,
-          repo: slug,
-          kind,
-          number,
+    getDetail: input => detailFor(input, { fresh: false }),
+    async buildDraft(input) {
+      if (input.item && input.workflowRole) {
+        const state = store.load();
+        const repo = gh.normalizeRepoSlug(input.repo || input.item.repo);
+        const style = resolveEffectiveReplyStyle(state, repo, input.overrideStyleId);
+        const targetVersion = input.targetVersion ?? input.nextVersion ?? state.targetVersions[repo] ?? '';
+        const template = templateFor(input.item, input.template);
+        const draft = buildMottyReplyDraft({
+          ...input,
+          item: { ...input.item, repo },
+          style,
+          template,
+          shortSha: input.shortSha || '',
+          targetVersion,
         });
+        return { ok: true, draft, shortSha: input.shortSha || '', nextVersion: targetVersion, relatedCommits: [] };
       }
-      const updated = store.upsertTask(platform, slug, kind, number, { status: 'pushing' });
-      return { ok: true, task: updated, sessionId: task.sessionId, message, clientManaged: typeof hostHooks.sendSessionMessage !== 'function' };
+      const data = await detailFor(input, { fresh: false });
+      return { ok: true, draft: data.replyDraft, shortSha: data.matchedSha, nextVersion: data.targetVersion, relatedCommits: data.relatedCommits };
     },
-
-    async prepareVerify({ repo, kind = 'issue', number, workspacePath = '' }) {
-      const state = store.load();
-      const slug = normalizeRepoSlug(repo);
-      const detail = await getItemDetail({ repo: slug, kind, number });
-      const localPath = state.localPaths[slug] || workspacePath || '';
-      const [gitInfo, relatedCommits] = localPath
-        ? await Promise.all([inspectLocalRepoGit(localPath), findRelatedCommits(localPath, number)])
-        : [{ available: false }, []];
-      const targetVersion = state.targetVersions[slug] || gitInfo.nextVersion || '';
-      const prompt = buildVerifyPrompt({ repo: slug, detail, localPath, gitInfo, relatedCommits, targetVersion });
-      const title = `核查 #${detail.number} ${detail.title}`.slice(0, 100);
-      return {
-        ok: true,
-        repo: slug,
-        kind,
-        number: detail.number,
-        title,
-        prompt,
-        localPath,
-        targetVersion,
-        relatedCommits,
-        detail,
-      };
+    async addRepo({ repo, localPath }) { return config(store.addRepo(repo, { localPath })); },
+    async removeRepo({ repo }) { return config(store.removeRepo(repo)); },
+    async selectRepo({ repo, repos }) { return config(repos ? store.selectRepos(repos) : store.selectRepo(repo)); },
+    async selectRepos({ repos }) { return config(store.selectRepos(repos)); },
+    async updateRepoConfig(input) { return config(store.setRepoConfig(input.repo, input)); },
+    prepareSolve: input => prepare(input, 'solve'), prepareVerify: input => prepare(input, 'verify'),
+    startSolve: input => start(input, 'solve'), startVerify: input => start(input, 'verify'),
+    async recordTask() { throw new Error('不允许直接修改任务，请使用阶段上报'); },
+    async cancelTask(input) {
+      return change(input, await identity(input), task => {
+        if (task.operation === 'push' || task.status === 'closed') throw new Error('只能核查远端');
+        Object.assign(task, { status: 'cancelled', lastError: '用户取消' });
+      });
     },
-
-    async startVerify({ repo, kind = 'issue', number, workspacePath = '', projectId = '' }) {
-      const prepared = await this.prepareVerify({ repo, kind, number, workspacePath });
-      if (typeof hostHooks.startSolveSession !== 'function') {
-        return { ...prepared, clientManaged: true };
+    async confirmFirstStage(input) {
+      const viewer = await identity(input);
+      const task = current(store.load(), input, viewer);
+      if (task.operation === 'push' || !task.sessionId || !['running', 'unknown'].includes(task.status)) throw new Error('不能手动确认');
+      let branch = task.branch;
+      if (task.workflowRole === 'contributor' && task.operation === 'solve') {
+        branch = (await gh.inspectLocalRepoGit(task.localPath)).branch;
+        if (!branch || branch === 'HEAD' || branch === task.base) throw new Error('请确认独立贡献分支');
       }
-      const created = await hostHooks.startSolveSession({
-        title: prepared.title,
-        prompt: prepared.prompt,
-        cwd: prepared.localPath,
-        projectId,
-        repo: prepared.repo,
-        kind: prepared.kind,
-        number: prepared.number,
+      const signature = JSON.stringify(['succeeded', 'review', undefined, undefined]);
+      return change(input, viewer, entry => {
+        if (entry.status !== task.status) throw new Error('阶段已变化');
+        Object.assign(entry, { status: 'review', branch, outcome: 'succeeded', signature, manual: true });
       });
-      const task = store.upsertTask(platform, prepared.repo, prepared.kind, prepared.number, {
-        status: 'running',
-        sessionId: created.sessionId,
-        title: prepared.title,
-        localPath: prepared.localPath,
-        targetVersion: prepared.targetVersion,
-      });
-      return { ok: true, task, sessionId: created.sessionId, title: prepared.title };
     },
-
-    async directReplyAndClose({ repo, kind = 'issue', number, body, close = true, mergePr = false, mergeMethod = 'squash' }) {
-      const placeholders = findUnfilledPlaceholders(body);
-      if (placeholders.length > 0) {
-        throw new Error(`回复草稿仍包含未填写的模板占位符（${placeholders.join('、')}），请先核实代码并补全真实内容后再发布。`);
-      }
-      const result = await postReplyAndClose({ repo, kind, number, body, close, mergePr, mergeMethod });
-      const task = store.upsertTask(platform, repo, kind, number, {
-        status: close || mergePr ? 'closed' : 'review',
-        lastReplyUrl: result.commentUrl,
+    async reopen(input) {
+      const { item, viewer, allowedActions } = await inspect(input, false);
+      if (!allowedActions.reopen) throw new Error('不允许重开');
+      const response = await gh.reopenItem(item);
+      store.update(state => {
+        const task = state.tasks[key({ ...item, viewer })];
+        if (task) task.status = 'idle';
       });
-      return { ...result, task };
-    },
-
-    async reopen({ repo, kind = 'issue', number }) {
-      const result = await reopenItem({ repo, kind, number });
-      const existing = store.getTask(platform, repo, kind, number);
-      if (existing) {
-        store.upsertTask(platform, repo, kind, number, { status: 'review' });
-      }
-      return result;
-    },
-
-    async buildDraft({ repo, kind = 'issue', number, template, shortSha, nextVersion, rootCause, fixSummary, implementation, unverifiedNote }) {
-      const state = store.load();
-      const slug = normalizeRepoSlug(repo);
-      const localPath = state.localPaths[slug] || '';
-      const [gitInfo, relatedCommits] = localPath
-        ? await Promise.all([inspectLocalRepoGit(localPath), findRelatedCommits(localPath, number)])
-        : [{ available: false }, []];
-      const resolvedSha = shortSha || relatedCommits[0]?.sha || '<commit>';
-      const resolvedVer = nextVersion ?? (state.targetVersions[slug] || gitInfo.nextVersion || '');
-      const draft = buildMottyReplyDraft({
-        item: { kind, number: Number(number) },
-        template,
-        shortSha: resolvedSha,
-        nextVersion: resolvedVer,
-        rootCause,
-        fixSummary,
-        implementation,
-        unverifiedNote,
-      });
-      return { ok: true, draft, shortSha: resolvedSha, nextVersion: resolvedVer, relatedCommits };
+      return response;
     },
   };
 }
+
+export const routes = {
+  '/bootstrap': 'getBootstrap', '/items': 'listItems', '/detail': 'getDetail', '/draft': 'buildDraft',
+  '/repos/add': 'addRepo', '/repos/remove': 'removeRepo', '/repos/select': 'selectRepo', '/repos/select-multi': 'selectRepos',
+  '/repos/account': 'listAccountRepos', '/repos/search': 'searchRepos', '/repos/locate': 'locateLocalRepo', '/repos/config': 'updateRepoConfig', '/image': 'proxyImage', '/styles/list': 'listReplyStyles',
+  '/styles/save': 'saveReplyStyle', '/styles/delete': 'deleteReplyStyle', '/styles/default': 'setDefaultReplyStyle',
+  '/solve': 'startSolve', '/verify': 'startVerify', '/push-reply': 'triggerPushReply', '/direct-reply': 'directReplyAndClose',
+  '/reopen': 'reopen', '/tasks/record': 'recordTask', '/tasks/cancel': 'cancelTask', '/tasks/dispatch-ack': 'confirmDispatch',
+  '/tasks/report-stage': 'reportStageResult', '/tasks/confirm-first': 'confirmFirstStage',
+};

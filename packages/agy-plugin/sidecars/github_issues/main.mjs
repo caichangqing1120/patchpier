@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
-import { createGithubIssuesApi } from './core.bundle.mjs';
+import { createGithubIssuesApi, routes } from './core.bundle.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = join(__dirname, 'web');
@@ -22,7 +22,9 @@ async function callConversationService(method, body) {
   });
   const text = await res.text();
   if (!res.ok) {
-    throw new Error(`ConversationService.${method} failed (${res.status}): ${text.slice(0, 240)}`);
+    const error = new Error(`ConversationService.${method} failed (${res.status}): ${text.slice(0, 240)}`);
+    error.status = res.status;
+    throw error;
   }
   return text ? JSON.parse(text) : {};
 }
@@ -38,13 +40,11 @@ const hostHooks = {
         try {
           const conv = await callConversationService('GetConversation', { conversationId: id });
           const runState = conv?.state?.runState || conv?.conversation?.state?.runState || '';
-          out[id] = {
-            exists: true,
-            running: runState === 'RUN_STATE_RUNNING' || runState === 'RUN_STATE_CANCELLING',
-            runState,
-          };
-        } catch {
-          out[id] = { exists: false, running: false };
+          const state = ['RUN_STATE_RUNNING', 'RUN_STATE_CANCELLING'].includes(runState) ? 'running'
+            : ['RUN_STATE_STOPPED', 'RUN_STATE_IDLE', 'RUN_STATE_COMPLETED'].includes(runState) ? 'stopped' : 'error';
+          out[id] = { state, runState };
+        } catch (error) {
+          out[id] = { state: error.status === 404 ? 'missing' : 'error', error: error.message };
         }
       })
     );
@@ -67,11 +67,12 @@ const hostHooks = {
       if (id) {
         return { sessionId: id };
       }
+      throw new Error('会话创建结果未知，请在宿主中核查');
     } catch (err) {
-      console.error('[github-issues] CreateConversation fallback to agentapi:', err.message);
+      if (![404, 501].includes(err.status)) throw err;
     }
 
-    const fallback = sidecar.startConversation(prompt, { projectId: resolvedProjectId });
+    const fallback = await sidecar.startConversation(prompt, { projectId: resolvedProjectId });
     const id = fallback?.conversationId || fallback?.id || fallback?.response?.conversationId || '';
     if (!id) {
       throw new Error('无法创建解决会话，请确认 Antigravity Language Server 正在运行。');
@@ -81,7 +82,8 @@ const hostHooks = {
 
   async sendSessionMessage({ sessionId, message, projectId }) {
     const resolvedProjectId = projectId || sidecar.config?.projectId || '';
-    sidecar.sendMessage(sessionId, message, { projectId: resolvedProjectId });
+    const result = await sidecar.sendMessage(sessionId, message, { projectId: resolvedProjectId });
+    if (result?.ok === false) throw new Error(result.error?.message || '消息投递失败');
     return { ok: true };
   },
 };
@@ -117,23 +119,7 @@ sidecar.api('/app.js', () => {
   });
 }, 'GET');
 
-sidecar.api('/api/bootstrap', (data) => api.getBootstrap(data), 'POST');
-sidecar.api('/api/items', (data) => api.listItems(data), 'POST');
-sidecar.api('/api/detail', (data) => api.getDetail(data), 'POST');
-sidecar.api('/api/repos/add', (data) => api.addRepo(data), 'POST');
-sidecar.api('/api/repos/remove', (data) => api.removeRepo(data), 'POST');
-sidecar.api('/api/repos/select', (data) => api.selectRepo(data), 'POST');
-sidecar.api('/api/repos/select-multi', (data) => api.selectRepos(data), 'POST');
-sidecar.api('/api/repos/account', (data) => api.listAccountRepos(data), 'POST');
-sidecar.api('/api/repos/config', (data) => api.updateRepoConfig(data), 'POST');
-sidecar.api('/api/solve', (data) => api.startSolve(data), 'POST');
-sidecar.api('/api/verify', (data) => api.startVerify(data), 'POST');
-sidecar.api('/api/push-reply', (data) => api.triggerPushReply(data), 'POST');
-sidecar.api('/api/direct-reply', (data) => api.directReplyAndClose(data), 'POST');
-sidecar.api('/api/reopen', (data) => api.reopen(data), 'POST');
-sidecar.api('/api/draft', (data) => api.buildDraft(data), 'POST');
-sidecar.api('/api/tasks/record', (data) => api.recordTask(data), 'POST');
-sidecar.api('/api/tasks/cancel', (data) => api.cancelTask(data), 'POST');
+for (const [path, method] of Object.entries(routes)) sidecar.api(`/api${path}`, data => api[method](data), 'POST');
 
 sidecar.run().catch((err) => {
   console.error('[github-issues] failed to start sidecar:', err);

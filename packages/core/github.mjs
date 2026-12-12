@@ -1,5 +1,8 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
@@ -8,31 +11,20 @@ const GH_TIMEOUT_MS = 25_000;
 const GIT_TIMEOUT_MS = 10_000;
 const MAX_BUFFER = 8 * 1024 * 1024;
 
-let cachedViewer = null;
-let cachedViewerAt = 0;
-const VIEWER_TTL_MS = 5 * 60 * 1000;
-
-let cachedAccountRepos = null;
-let cachedAccountReposAt = 0;
-const ACCOUNT_REPOS_TTL_MS = 3 * 60 * 1000;
+const pending = new Map();
+export const host = process.env.GH_HOST || 'github.com';
 
 export function normalizeRepoSlug(input) {
   const raw = String(input || '').trim();
   if (!raw) return '';
   // Support full GitHub URLs like https://github.com/owner/repo(.git) or git@github.com:owner/repo.git
-  const urlMatch = raw.match(/(?:github\.com[:/])([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?$/i);
-  if (urlMatch) {
-    return `${urlMatch[1]}/${urlMatch[2]}`;
-  }
-  const slugMatch = raw.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
-  if (slugMatch) {
-    return `${slugMatch[1]}/${slugMatch[2]}`;
-  }
-  return '';
+  const url = raw.match(/^(?:https:\/\/|ssh:\/\/git@|git@)([\w.-]+)[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?(?:\/.*)?$/i);
+  const slug = url && url[1].toLowerCase() === host ? url[2] : raw;
+  return isValidRepoSlug(slug) ? slug : '';
 }
 
 export function isValidRepoSlug(repo) {
-  return /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(String(repo || ''));
+  return typeof repo === 'string' && /^[\w][\w.-]*\/(?!\.{1,2}$)[\w.-]+$/.test(repo);
 }
 
 async function runCmd(bin, args, { cwd, timeout = GH_TIMEOUT_MS, input } = {}) {
@@ -69,82 +61,283 @@ export async function runGhJson(args, opts = {}) {
   return JSON.parse(trimmed);
 }
 
-export async function getViewerLogin(force = false) {
-  const now = Date.now();
-  if (!force && cachedViewer && now - cachedViewerAt < VIEWER_TTL_MS) {
-    return cachedViewer;
+let viewerCache = { scope: '', login: '', expiresAt: 0 };
+export async function getViewerLogin(fresh = false) {
+  const scope = `${host}|${process.env.GH_CONFIG_DIR || ''}|${process.env.HOME || ''}|${process.env.MOCK_HOME || ''}`;
+  if (!fresh && !process.env.MOCK_HOME && viewerCache.scope === scope && viewerCache.login && viewerCache.expiresAt > Date.now()) {
+    return viewerCache.login;
   }
-  try {
-    const out = await runCmd('gh', ['api', 'user', '--jq', '.login']);
-    const login = out.trim();
-    if (login) {
-      cachedViewer = login;
-      cachedViewerAt = now;
-      return login;
-    }
-  } catch {
-    // Fallback if gh auth is missing or offline
-  }
-  return cachedViewer || '';
+  const login = (await runCmd('gh', ['api', 'user', '--jq', '.login'])).trim();
+  if (!/^[\w-]+$/.test(login)) throw new Error('GitHub 未登录');
+  viewerCache = { scope, login, expiresAt: Date.now() + 60_000 };
+  return login;
 }
 
-export async function checkGhAuth() {
+export async function checkGhAuth(fresh = true) {
   try {
-    const login = await getViewerLogin(true);
+    const login = await getViewerLogin(fresh);
     return { ok: Boolean(login), login };
   } catch (err) {
     return { ok: false, login: '', error: err.message };
   }
 }
 
-export async function listUserRepos({ force = false } = {}) {
-  const now = Date.now();
-  if (!force && Array.isArray(cachedAccountRepos) && now - cachedAccountReposAt < ACCOUNT_REPOS_TTL_MS) {
-    return cachedAccountRepos;
-  }
-  try {
-    const raw = await runGhJson([
-      'api',
-      'user/repos?affiliation=owner,collaborator,organization_member&sort=pushed&per_page=100',
-    ]);
-    const list = (Array.isArray(raw) ? raw : [])
-      .map((r) => ({
-        repo: normalizeRepoSlug(r?.full_name || ''),
-        private: Boolean(r?.private),
-        fork: Boolean(r?.fork),
-        openIssuesCount: Number(r?.open_issues_count || 0),
-        pushedAt: String(r?.pushed_at || r?.updated_at || ''),
-      }))
-      .filter((r) => isValidRepoSlug(r.repo));
-    cachedAccountRepos = list;
-    cachedAccountReposAt = now;
-    return list;
-  } catch {
-    return Array.isArray(cachedAccountRepos) ? cachedAccountRepos : [];
-  }
+async function pages(...args) {
+  const data = await runGhJson(['api', ...args, '--paginate', '--slurp']);
+  if (!Array.isArray(data)) throw new Error('GitHub 分页响应不完整');
+  return data.flat();
 }
 
-export async function detectRepoFromPath(dirPath) {
-  const clean = String(dirPath || '').trim().replace(/^file:\/\//, '');
-  const decoded = clean ? decodeURIComponent(clean) : '';
-  if (!decoded || !existsSync(decoded)) return null;
+function metadata(raw) {
+  const permissions = raw.permissions || {};
+  return { permissions, canPush: [permissions.admin, permissions.maintain, permissions.push].includes(true),
+    isFork: Boolean(raw.fork), parentRepo: raw.parent?.full_name || '', defaultBranch: raw.default_branch || '', fetchedAt: Date.now() };
+}
+
+function cache(store, viewer, entries) {
+  store?.update(state => {
+    const accounts = state.repoMetaCache[host] ??= {};
+    Object.assign(accounts[viewer] ??= {}, entries);
+  });
+}
+
+const userReposCache = new Map();
+export async function listUserRepos({ store, viewer, force = false } = {}) {
+  viewer ||= await getViewerLogin();
+  const cacheKey = `${host}|${viewer}|${process.env.MOCK_HOME || ''}`;
+  const cached = userReposCache.get(cacheKey);
+  if (!force && !process.env.MOCK_HOME && cached && cached.expiresAt > Date.now()) {
+    return cached.list;
+  }
+  const raw = await pages('user/repos?affiliation=owner,collaborator,organization_member&sort=pushed&per_page=100');
+  const list = raw.filter(entry => isValidRepoSlug(entry.full_name)).map(entry => ({
+    repo: entry.full_name, private: Boolean(entry.private), fork: Boolean(entry.fork), ...metadata(entry),
+    openIssuesCount: Number(entry.open_issues_count || 0), pushedAt: entry.pushed_at || entry.updated_at || '',
+  }));
+  cache(store, viewer, Object.fromEntries(list.map(entry => [entry.repo, entry])));
+  userReposCache.set(cacheKey, { list, expiresAt: Date.now() + 180_000 });
+  return list;
+}
+
+const repoSearchCache = new Map();
+export async function searchRepositories({ query, perPage = 8 } = {}) {
+  const q = String(query || '').trim();
+  if (q.length < 2) return [];
+  const limit = Math.max(1, Math.min(20, Number(perPage) || 8));
+  const cacheKey = `${host}:${limit}:${q.toLowerCase()}`;
+  const cached = repoSearchCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) return cached.items;
+  const raw = await runGhJson([
+    'api', '--method', 'GET', 'search/repositories',
+    '-f', `q=${q}`,
+    '-f', `per_page=${limit}`,
+    '-f', 'sort=stars',
+  ]);
+  const items = (Array.isArray(raw?.items) ? raw.items : [])
+    .filter(entry => isValidRepoSlug(entry?.full_name))
+    .map(entry => ({
+      repo: entry.full_name,
+      private: Boolean(entry.private),
+      fork: Boolean(entry.fork),
+      openIssuesCount: Number(entry.open_issues_count || 0),
+      stars: Number(entry.stargazers_count || 0),
+      description: String(entry.description || '').slice(0, 120),
+    }));
+  repoSearchCache.set(cacheKey, { items, expiresAt: Date.now() + 30_000 });
+  if (repoSearchCache.size > 50) repoSearchCache.delete(repoSearchCache.keys().next().value);
+  return items;
+}
+
+export async function repoMetadata(repo, viewer, store, fresh = false) {
+  if (!isValidRepoSlug(repo)) throw new Error('无效仓库');
+  const previous = store?.load().repoMetaCache[host]?.[viewer]?.[repo];
+  if (!fresh && previous && Object.keys(previous.permissions).length && Date.now() - previous.fetchedAt < 180000) return previous;
+  const key = `${host}:${viewer}:${repo}`;
+  if (!pending.has(key)) pending.set(key, runGhJson(['api', `repos/${repo}`]).then(raw => {
+    if (raw.full_name?.toLowerCase() !== repo.toLowerCase()) throw new Error('仓库身份不匹配');
+    return metadata(raw);
+  }).finally(() => pending.delete(key)));
+  const result = await pending.get(key);
+  cache(store, viewer, { [repo]: result });
+  return result;
+}
+
+const git = (cwd, ...args) => runCmd('git', args, { cwd, timeout: GIT_TIMEOUT_MS });
+
+export async function detectRepoFromPath(dirPath, viewer, store) {
+  const dir = dirPath?.startsWith('file://') ? fileURLToPath(dirPath) : dirPath;
+  if (!dir || !existsSync(dir)) return null;
+  let localPath;
   try {
-    const topLevel = (await runCmd('git', ['rev-parse', '--show-toplevel'], { cwd: decoded, timeout: GIT_TIMEOUT_MS })).trim();
-    const remoteUrl = (await runCmd('git', ['remote', 'get-url', 'origin'], { cwd: topLevel, timeout: GIT_TIMEOUT_MS })).trim();
-    const repo = normalizeRepoSlug(remoteUrl);
-    if (!repo) return null;
-    return { repo, localPath: topLevel, remoteUrl };
+    localPath = realpathSync((await git(dir, 'rev-parse', '--show-toplevel')).trim());
   } catch {
     return null;
   }
+  const names = (await git(localPath, 'remote')).trim().split('\n');
+  async function remote(name) {
+    if (!names.includes(name)) return '';
+    const urls = await Promise.all([[], ['--push']].map(flags => git(localPath, 'remote', 'get-url', ...flags, '--all', name)));
+    const slugs = urls.map(url => {
+      const raw = url.trim();
+      if (!/^(?:https:\/\/|ssh:\/\/git@|git@)[\w.-]+[:/][\w.-]+\/[\w.-]+\/?$/.test(raw)) return '';
+      return normalizeRepoSlug(raw);
+    });
+    return slugs[0] && slugs[0] === slugs[1] ? slugs[0] : null;
+  }
+  const [origin, upstream] = await Promise.all(['origin', 'upstream'].map(remote));
+  if (!origin || upstream === null) return null;
+  viewer ||= await getViewerLogin();
+  const own = origin.split('/')[0].toLowerCase() === viewer.toLowerCase();
+  const meta = own ? await repoMetadata(origin, viewer, store) : null;
+  const parent = meta?.isFork && meta.canPush ? meta.parentRepo : '';
+  if (upstream && (!parent || upstream.toLowerCase() !== parent.toLowerCase())) return null;
+  const targetRepo = parent || origin;
+  let forkRepo = parent ? origin : '';
+  let forkRemote = parent ? 'origin' : '';
+  if (!forkRepo) {
+    for (const extraName of names.filter(n => n && n !== 'origin' && n !== 'upstream')) {
+      const slug = await remote(extraName).catch(() => null);
+      if (!slug || slug.split('/')[0].toLowerCase() !== viewer.toLowerCase()) continue;
+      const extraMeta = await repoMetadata(slug, viewer, store).catch(() => null);
+      if (extraMeta?.isFork && extraMeta.canPush && extraMeta.parentRepo?.toLowerCase() === targetRepo.toLowerCase()) {
+        forkRepo = slug;
+        forkRemote = extraName;
+        break;
+      }
+    }
+  }
+  return { repo: targetRepo, localPath, origin, upstream, forkRepo, forkRemote };
 }
 
-export function bumpPatchVersion(tag) {
-  const raw = String(tag || '').trim();
-  const m = raw.match(/^(v?)(\d+)\.(\d+)\.(\d+)(.*)$/);
-  if (!m) return '';
-  const [, prefix, major, minor, patch] = m;
-  return `${prefix}${major}.${minor}.${Number(patch) + 1}`;
+export async function findUserForkForRepo(repo, viewer, store) {
+  const slug = normalizeRepoSlug(repo);
+  if (!isValidRepoSlug(slug)) return '';
+  viewer ||= await getViewerLogin();
+  const repoName = slug.split('/')[1];
+  const candidate = `${viewer}/${repoName}`;
+  if (candidate.toLowerCase() !== slug.toLowerCase()) {
+    try {
+      const meta = await repoMetadata(candidate, viewer, store);
+      if (meta?.isFork && meta.canPush && meta.parentRepo?.toLowerCase() === slug.toLowerCase()) {
+        return candidate;
+      }
+    } catch {}
+  }
+  const cached = store?.load()?.repoMetaCache?.[host]?.[viewer] || {};
+  for (const [full, meta] of Object.entries(cached)) {
+    if (full.split('/')[0].toLowerCase() === viewer.toLowerCase() &&
+        meta?.isFork && meta.canPush && meta.parentRepo?.toLowerCase() === slug.toLowerCase()) {
+      return full;
+    }
+  }
+  return '';
+}
+
+const SKIP_DIRS = new Set([
+  'node_modules', '.git', 'Library', 'Applications', 'Movies', 'Music', 'Pictures', 'Public',
+  'Downloads', 'Trash', '.Trash', 'dist', 'build', 'target', 'vendor', 'venv', '.venv', '__pycache__',
+]);
+
+function readGitConfigFast(dir) {
+  try {
+    const dotGit = join(dir, '.git');
+    const st = statSync(dotGit);
+    if (st.isDirectory()) {
+      const cfg = join(dotGit, 'config');
+      return existsSync(cfg) ? readFileSync(cfg, 'utf8') : '';
+    }
+    if (st.isFile()) {
+      const ptr = readFileSync(dotGit, 'utf8').match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+      if (!ptr) return '';
+      const gitDir = ptr.startsWith('/') ? ptr : join(dir, ptr);
+      const common = existsSync(join(gitDir, 'commondir'))
+        ? join(gitDir, readFileSync(join(gitDir, 'commondir'), 'utf8').trim())
+        : gitDir;
+      const cfg = join(common, 'config');
+      return existsSync(cfg) ? readFileSync(cfg, 'utf8') : '';
+    }
+  } catch {}
+  return '';
+}
+
+export async function findLocalReposForSlug({ repo, viewer, store, workspacePaths = [], extraRoots = [], maxDepth = 3 } = {}) {
+  const slug = normalizeRepoSlug(repo);
+  if (!isValidRepoSlug(slug)) return [];
+  const slugLower = slug.toLowerCase();
+  const repoNameLower = slugLower.split('/')[1] || slugLower;
+  const home = process.env.HOME || homedir();
+
+  const roots = [];
+  const addRoot = (dir, depth) => {
+    const clean = dir?.startsWith('file://') ? fileURLToPath(dir) : dir;
+    if (!clean || !existsSync(clean)) return;
+    try {
+      const real = realpathSync(clean);
+      if (!roots.some(r => r.dir === real)) roots.push({ dir: real, depth });
+    } catch {}
+  };
+
+  for (const wp of workspacePaths || []) addRoot(wp, 1);
+  for (const r of extraRoots || []) addRoot(r, 2);
+  if (home && existsSync(home)) addRoot(home, maxDepth);
+
+  const candidates = new Set();
+  const visited = new Set();
+  let scanned = 0;
+  const MAX_SCAN = 2500;
+
+  function walk(dir, depthLeft) {
+    if (scanned >= MAX_SCAN || depthLeft < 0 || visited.has(dir)) return;
+    visited.add(dir);
+    scanned++;
+    const dotGit = join(dir, '.git');
+    if (existsSync(dotGit)) {
+      const cfg = readGitConfigFast(dir).toLowerCase();
+      if (cfg && (cfg.includes(slugLower) || cfg.includes(`/${repoNameLower}`) || cfg.includes(`:${repoNameLower}`))) {
+        candidates.add(dir);
+      }
+      return;
+    }
+    if (depthLeft === 0) return;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+      if (entry.name.startsWith('.') || SKIP_DIRS.has(entry.name)) continue;
+      walk(join(dir, entry.name), depthLeft - 1);
+      if (scanned >= MAX_SCAN) return;
+    }
+  }
+
+  for (const { dir, depth } of roots) walk(dir, depth);
+
+  const matches = [];
+  const seenPaths = new Set();
+  for (const candidate of candidates) {
+    try {
+      const binding = await detectRepoFromPath(candidate, viewer, store);
+      if (binding && binding.repo.toLowerCase() === slugLower && !seenPaths.has(binding.localPath)) {
+        seenPaths.add(binding.localPath);
+        const gitInfo = await inspectLocalRepoGit(binding.localPath);
+        matches.push({ ...binding, branch: gitInfo.branch || '', dirty: Boolean(gitInfo.dirty) });
+      }
+    } catch {}
+  }
+  return matches;
+}
+
+export async function checkIdentity(localPath, viewer, baseline, { allowedEmails = [] } = {}) {
+  if (!baseline || baseline.startsWith('-')) throw new Error('缺少提交基线');
+  const email = (await git(localPath, 'config', 'user.email')).trim().toLowerCase();
+  const commits = (await git(localPath, 'log', '--format=%h%x09%ae%x09%ce', `${baseline}..HEAD`, '--')).trim().split('\n').filter(Boolean);
+  const bad = commits.filter(line => line.split('\t').slice(1).some(value => value.toLowerCase() !== email));
+  const noreply = email.replace(/^\d+\+/, '') === `${viewer.toLowerCase()}@users.noreply.github.com`;
+  const confirmed = allowedEmails.map(entry => String(entry || '').trim().toLowerCase()).includes(email);
+  if ((!noreply && !confirmed) || bad.length) {
+    const affected = (noreply || confirmed) ? bad : commits;
+    throw new Error(`邮箱未确认或身份不符，请配置当前账号 noreply 邮箱。涉及提交：${affected.map(line => line.split('\t')[0]).join(', ') || '无'}`);
+  }
+  return commits.map(line => line.split('\t')[0]);
 }
 
 export async function inspectLocalRepoGit(localPath) {
@@ -155,7 +348,7 @@ export async function inspectLocalRepoGit(localPath) {
     const [branchRaw, shaRaw, statusRaw, tagRaw] = await Promise.all([
       runCmd('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: localPath, timeout: GIT_TIMEOUT_MS }).catch(() => ''),
       runCmd('git', ['rev-parse', '--short=8', 'HEAD'], { cwd: localPath, timeout: GIT_TIMEOUT_MS }).catch(() => ''),
-      runCmd('git', ['status', '--porcelain'], { cwd: localPath, timeout: GIT_TIMEOUT_MS }).catch(() => ''),
+      git(localPath, 'status', '--short'),
       runCmd('git', ['describe', '--tags', '--abbrev=0'], { cwd: localPath, timeout: GIT_TIMEOUT_MS }).catch(() => ''),
     ]);
     const latestTag = tagRaw.trim();
@@ -164,7 +357,8 @@ export async function inspectLocalRepoGit(localPath) {
       branch: branchRaw.trim(),
       shortSha: shaRaw.trim(),
       latestTag,
-      nextVersion: bumpPatchVersion(latestTag),
+      nextVersion: '',
+      statusShort: statusRaw.trimEnd(),
       dirty: statusRaw.trim().length > 0,
     };
   } catch {
@@ -195,6 +389,73 @@ export async function findRelatedCommits(localPath, number) {
   } catch {
     return [];
   }
+}
+
+const missing = new Map();
+export async function discoverContributionGuides({ localPath, repo, ref = '', viewer, maxChars = 12_000 }) {
+  const folder = '.github/PULL_REQUEST_TEMPLATE';
+  const names = ['CONTRIBUTING.md', '.github/CONTRIBUTING.md', 'docs/CONTRIBUTING.md', 'AGENTS.md', 'CLAUDE.md',
+    '.github/PULL_REQUEST_TEMPLATE.md', '.github/pull_request_template.md'];
+  const root = localPath && realpathSync(localPath);
+  if (!root) viewer ||= await getViewerLogin();
+  const seenLocal = new Set();
+  async function read(name) {
+    if (root) {
+      const path = join(root, name);
+      if (!existsSync(path)) return null;
+      const real = realpathSync(path);
+      if (!real.startsWith(root + sep)) return null;
+      const stat = statSync(real);
+      if (name === folder) return stat.isDirectory() ? readdirSync(real) : null;
+      if (!stat.isFile()) return null;
+      const fileId = `${stat.dev}:${stat.ino}`;
+      if (seenLocal.has(fileId)) return null;
+      seenLocal.add(fileId);
+      return readFileSync(real, 'utf8');
+    }
+    const endpoint = `repos/${repo}/contents/${name.split('/').map(encodeURIComponent).join('/')}${ref ? `?ref=${encodeURIComponent(ref)}` : ''}`;
+    const key = `${host}:${viewer}:${endpoint}`;
+    if (missing.get(key) > Date.now()) return null;
+    try {
+      const entry = await runGhJson(['api', endpoint]);
+      if (name === folder) return entry.filter(file => file.type === 'file').map(file => file.name);
+      if (entry.type === 'symlink') return null;
+      return Buffer.from(entry.content, 'base64').toString('utf8');
+    } catch (error) {
+      if (!/HTTP 404\b/.test(error.message)) throw error;
+      missing.set(key, Date.now() + 60000);
+      return null;
+    }
+  }
+  for (const file of await read(folder) || []) if (/^[^/]+\.md$/i.test(file)) names.push(`${folder}/${file}`);
+  const guides = [];
+  if (root) {
+    for (const path of names) {
+      const text = await read(path);
+      if (text) guides.push({ path, text: text.length > maxChars ? text.slice(0, maxChars) + '\n[已截断]' : text });
+    }
+  } else {
+    const fetched = await Promise.all(names.map(async path => {
+      const text = await read(path);
+      return text && { path, text: text.length > maxChars ? text.slice(0, maxChars) + '\n[已截断]' : text };
+    }));
+    const seenRemote = new Set();
+    for (const g of fetched) {
+      if (!g) continue;
+      const k = g.path.toLowerCase();
+      if (seenRemote.has(k)) continue;
+      seenRemote.add(k);
+      guides.push(g);
+    }
+  }
+  return guides;
+}
+
+export async function findMatchingPulls({ repo, forkRepo, branch, base }) {
+  const head = `${forkRepo.split('/')[0]}:${branch}`;
+  const rows = await pages('--method', 'GET', `repos/${repo}/pulls`, '-f', `head=${head}`, '-f', `base=${base}`, '-f', 'state=all');
+  return rows.filter(row => row.head?.repo?.full_name?.toLowerCase() === forkRepo.toLowerCase() && row.head.ref === branch && row.base?.ref === base)
+    .map(row => mapPrItem(row, repo));
 }
 
 function normalizeLabel(label) {
@@ -234,7 +495,7 @@ function mapIssueItem(raw, repo = '') {
 }
 
 function mapPrItem(raw, repo = '') {
-  const merged = Boolean(raw.merged_at || raw.pull_request?.merged_at);
+  const merged = Boolean(raw.merged || raw.merged_at || raw.pull_request?.merged_at);
   return {
     repo,
     kind: 'pr',
@@ -252,18 +513,21 @@ function mapPrItem(raw, repo = '') {
     createdAt: String(raw.created_at || ''),
     updatedAt: String(raw.updated_at || ''),
     headRef: String(raw.head?.ref || ''),
+    headRepo: raw.head?.repo?.full_name || '',
+    headSha: raw.head?.sha || '',
+    mergeSha: raw.merge_commit_sha || '',
     baseRef: String(raw.base?.ref || ''),
     bodyPreview: String(raw.body || '').slice(0, 400),
   };
 }
 
-export async function listRepoItems({ repo, kind = 'issue', filter = 'open', perPage = 40, search = '' }) {
+export async function listRepoItems({ repo, kind = 'issue', filter = 'open', perPage = 40, search = '', viewer }) {
   const slug = normalizeRepoSlug(repo);
   if (!isValidRepoSlug(slug)) {
     throw new Error(`Invalid GitHub repository: ${repo}`);
   }
 
-  const viewer = await getViewerLogin();
+  viewer ||= await getViewerLogin();
   const stateParam = filter === 'all' ? 'all' : 'open';
   const limit = Math.max(10, Math.min(100, Number(perPage) || 40));
 
@@ -313,16 +577,16 @@ export async function listRepoItems({ repo, kind = 'issue', filter = 'open', per
   return { repo: slug, kind, filter, viewer, items };
 }
 
-export async function listMultiRepoItems({ repos = [], kind = 'issue', filter = 'open', perPage = 40, search = '' }) {
+export async function listMultiRepoItems({ repos = [], kind = 'issue', filter = 'open', perPage = 40, search = '', viewer }) {
   const uniqueRepos = [...new Set((Array.isArray(repos) ? repos : [repos]).map(normalizeRepoSlug).filter(isValidRepoSlug))];
-  const viewer = await getViewerLogin();
+  viewer ||= await getViewerLogin();
   if (uniqueRepos.length === 0) {
     return { repos: [], kind, filter, viewer, items: [], errors: [] };
   }
 
   const perRepoLimit = uniqueRepos.length === 1 ? perPage : Math.max(15, Math.min(40, Math.ceil((Number(perPage) || 40) / Math.min(uniqueRepos.length, 3)) + 10));
   const settled = await Promise.allSettled(
-    uniqueRepos.map((repo) => listRepoItems({ repo, kind, filter, perPage: perRepoLimit, search }))
+    uniqueRepos.map((repo) => listRepoItems({ repo, kind, filter, perPage: perRepoLimit, search, viewer }))
   );
 
   const items = [];
@@ -345,6 +609,13 @@ export async function listMultiRepoItems({ repos = [], kind = 'issue', filter = 
   return { repos: uniqueRepos, kind, filter, viewer, items, errors };
 }
 
+export async function getItem({ repo, kind = 'issue', number }) {
+  if (!isValidRepoSlug(repo) || !['issue', 'pr'].includes(kind) || !Number.isSafeInteger(Number(number)) || number <= 0) throw new Error('条目无效');
+  const raw = await runGhJson(['api', `repos/${repo}/${kind === 'pr' ? 'pulls' : 'issues'}/${Number(number)}`]);
+  if (raw.number !== Number(number) || (kind === 'issue' && raw.pull_request)) throw new Error('条目类型或编号不匹配');
+  return { ...(kind === 'pr' ? mapPrItem(raw, repo) : mapIssueItem(raw, repo)), body: raw.body || '' };
+}
+
 export async function getItemDetail({ repo, kind = 'issue', number }) {
   const slug = normalizeRepoSlug(repo);
   const num = Number(number);
@@ -352,15 +623,24 @@ export async function getItemDetail({ repo, kind = 'issue', number }) {
     throw new Error(`Invalid item reference: ${repo}#${number}`);
   }
 
+  const warnings = [];
+  const collect = endpoint => pages(`repos/${slug}/${endpoint}?per_page=100`).catch(error => {
+    warnings.push(`${endpoint} 读取不全：${error.message}`);
+    return [];
+  });
   if (kind === 'pr') {
-    const [prRaw, commentsRaw, filesRaw] = await Promise.all([
+    const [prRaw, commentsRaw, filesRaw, reviews, inline] = await Promise.all([
       runGhJson(['api', `repos/${slug}/pulls/${num}`]),
-      runGhJson(['api', `repos/${slug}/issues/${num}/comments?per_page=30`]).catch(() => []),
-      runGhJson(['api', `repos/${slug}/pulls/${num}/files?per_page=50`]).catch(() => []),
+      collect(`issues/${num}/comments`), collect(`pulls/${num}/files`), collect(`pulls/${num}/reviews`), collect(`pulls/${num}/comments`),
     ]);
     const item = mapPrItem(prRaw, slug);
+    const threads = {};
+    for (const comment of inline) (threads[comment.in_reply_to_id || comment.id] ??= []).push(comment);
+    const decisions = new Map();
+    for (const review of reviews) if (['CHANGES_REQUESTED', 'APPROVED', 'DISMISSED'].includes(review.state)) decisions.set(review.user?.login, review.state);
     return {
-      ...item,
+      ...item, warnings, reviews, threads,
+      reviewDecision: [...decisions.values()].includes('CHANGES_REQUESTED') ? 'CHANGES_REQUESTED' : [...decisions.values()].includes('APPROVED') ? 'APPROVED' : '',
       body: String(prRaw?.body || ''),
       additions: Number(prRaw?.additions || 0),
       deletions: Number(prRaw?.deletions || 0),
@@ -374,6 +654,7 @@ export async function getItemDetail({ repo, kind = 'issue', number }) {
       })),
       comments: (Array.isArray(commentsRaw) ? commentsRaw : []).map((c) => ({
         id: c.id,
+        url: c.html_url,
         author: c.user?.login || 'unknown',
         createdAt: c.created_at || '',
         body: String(c.body || ''),
@@ -383,14 +664,16 @@ export async function getItemDetail({ repo, kind = 'issue', number }) {
 
   const [issueRaw, commentsRaw] = await Promise.all([
     runGhJson(['api', `repos/${slug}/issues/${num}`]),
-    runGhJson(['api', `repos/${slug}/issues/${num}/comments?per_page=30`]).catch(() => []),
+    collect(`issues/${num}/comments`),
   ]);
+  if (issueRaw.pull_request) throw new Error('条目类型不匹配');
   const item = mapIssueItem(issueRaw, slug);
   return {
-    ...item,
+    ...item, warnings,
     body: String(issueRaw?.body || ''),
     comments: (Array.isArray(commentsRaw) ? commentsRaw : []).map((c) => ({
       id: c.id,
+      url: c.html_url,
       author: c.user?.login || 'unknown',
       createdAt: c.created_at || '',
       body: String(c.body || ''),
@@ -406,6 +689,10 @@ export async function postReplyAndClose({
   close = true,
   mergePr = false,
   mergeMethod = 'squash',
+  evidence = {},
+  checkpoint = () => {},
+  item,
+  viewer,
 }) {
   const slug = normalizeRepoSlug(repo);
   const num = Number(number);
@@ -417,28 +704,35 @@ export async function postReplyAndClose({
     throw new Error('Reply body cannot be empty');
   }
 
-  let commentResult = null;
-  let actionResult = null;
-
-  if (kind === 'pr' && mergePr) {
+  const save = patch => {
+    Object.assign(evidence, patch);
+    checkpoint(evidence);
+  };
+  if (kind === 'pr' && mergePr && !evidence.merged) {
     const methodFlag = ['merge', 'squash', 'rebase'].includes(mergeMethod) ? `--${mergeMethod}` : '--squash';
-    await runCmd('gh', ['pr', 'merge', String(num), '--repo', slug, methodFlag]);
-    actionResult = { merged: true, method: mergeMethod };
+    if (!item?.merged) await runCmd('gh', ['pr', 'merge', String(num), '--repo', slug, methodFlag, '--match-head-commit', item.headSha]);
+    const merged = await getItem({ repo: slug, kind, number: num });
+    if (!merged.merged) throw new Error('尚未确认合并，请核查远端');
+    save({ merged: true, method: mergeMethod, mergeSha: merged.mergeSha });
   }
-
-  commentResult = await runGhJson(
-    ['api', `repos/${slug}/issues/${num}/comments`, '-X', 'POST', '--input', '-'],
-    { input: JSON.stringify({ body: text }) }
-  );
-
-  if (close && !(kind === 'pr' && mergePr)) {
-    if (kind === 'pr') {
-      await runCmd('gh', ['pr', 'close', String(num), '--repo', slug]);
-      actionResult = { closed: true };
-    } else {
-      await runCmd('gh', ['issue', 'close', String(num), '--repo', slug, '--reason', 'completed']);
-      actionResult = { closed: true, reason: 'completed' };
+  if (!evidence.commentUrl) {
+    if (evidence.commentAttempted) {
+      const comments = await pages(`repos/${slug}/issues/${num}/comments?per_page=100`);
+      const normalize = s => String(s || '').replace(/\r\n/g, '\n').trim();
+      const match = comments.find(entry => entry.user?.login?.toLowerCase() === viewer?.toLowerCase() && normalize(entry.body) === normalize(text));
+      if (match) save({ commentUrl: match.html_url });
     }
+    if (!evidence.commentUrl) {
+      save({ commentAttempted: true });
+      const comment = await runGhJson(['api', `repos/${slug}/issues/${num}/comments`, '-X', 'POST', '--input', '-'],
+        { input: JSON.stringify({ body: text }) });
+      if (!comment?.html_url) throw new Error('评论结果未知');
+      save({ commentUrl: comment.html_url });
+    }
+  }
+  if (close && !mergePr && !evidence.closed) {
+    if (item?.state !== 'closed') await runCmd('gh', [kind, 'close', String(num), '--repo', slug, ...(kind === 'issue' ? ['--reason', 'completed'] : [])]);
+    save({ closed: true });
   }
 
   return {
@@ -446,8 +740,8 @@ export async function postReplyAndClose({
     repo: slug,
     kind,
     number: num,
-    commentUrl: commentResult?.html_url || '',
-    action: actionResult,
+    commentUrl: evidence.commentUrl,
+    action: evidence,
   };
 }
 
@@ -459,4 +753,107 @@ export async function reopenItem({ repo, kind = 'issue', number }) {
   }
   await runCmd('gh', [kind === 'pr' ? 'pr' : 'issue', 'reopen', String(num), '--repo', slug]);
   return { ok: true, repo: slug, kind, number: num };
+}
+
+const IMAGE_ALLOWED_HOSTS = new Set([
+  'github.com',
+  'user-images.githubusercontent.com',
+  'private-user-images.githubusercontent.com',
+  'raw.githubusercontent.com',
+  'avatars.githubusercontent.com',
+  'camo.githubusercontent.com',
+  'objects.githubusercontent.com',
+  'objects-origin.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'media.githubusercontent.com',
+]);
+const IMAGE_REDIRECT_HOST_RE = /^github-production-(?:user|release)-asset-[0-9a-f]+\.s3\.amazonaws\.com$/i;
+const PRIVATE_ASSET_UUID_RE = /^\/\d+\/\d+-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.[a-z0-9]+)?$/i;
+const IMAGE_ALLOWED_MIME = /^image\/(png|jpe?g|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon)$/i;
+const imageCache = new Map();
+
+export function canonicalizeGitHubImageUrl(rawUrl) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || '').trim());
+  } catch {
+    return String(rawUrl || '').trim();
+  }
+  if (u.protocol === 'https:' && u.hostname.toLowerCase() === 'private-user-images.githubusercontent.com') {
+    const m = u.pathname.match(PRIVATE_ASSET_UUID_RE);
+    if (m) return `https://github.com/user-attachments/assets/${m[1]}`;
+  }
+  return u.toString();
+}
+
+export function isAllowedGitHubImageUrl(rawUrl, { allowRedirectCdn = false } = {}) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || '').trim());
+  } catch {
+    return null;
+  }
+  if (u.protocol !== 'https:' || u.username || u.password) return null;
+  const h = u.hostname.toLowerCase();
+  if (IMAGE_ALLOWED_HOSTS.has(h)) {
+    if (h === 'github.com' && !/^\/(user-attachments\/assets\/|assets\/|[^/]+\/[^/]+\/(?:raw|blob)\/)/.test(u.pathname)) {
+      return null;
+    }
+    return u;
+  }
+  if (allowRedirectCdn && IMAGE_REDIRECT_HOST_RE.test(h)) return u;
+  return null;
+}
+
+export async function fetchGitHubImage(rawUrl) {
+  const canonical = canonicalizeGitHubImageUrl(rawUrl);
+  const initial = isAllowedGitHubImageUrl(canonical);
+  if (!initial) throw new Error('仅允许加载 GitHub 图片链接');
+  const cacheKey = initial.toString();
+  const hit = imageCache.get(cacheKey);
+  if (hit && hit.expiresAt > Date.now()) return hit.value;
+
+  let token = '';
+  async function getToken() {
+    if (token) return token;
+    try { token = (await runCmd('gh', ['auth', 'token'])).trim(); } catch { token = ''; }
+    return token;
+  }
+
+  let currentUrl = initial;
+  let res;
+  for (let hop = 0; hop < 6; hop++) {
+    const isGhOrigin = currentUrl.hostname.toLowerCase() === 'github.com';
+    const headers = { Accept: 'image/*,*/*;q=0.8', 'User-Agent': 'PatchPier' };
+    res = await fetch(currentUrl.toString(), { method: 'GET', headers, redirect: 'manual' });
+    if ((res.status === 401 || res.status === 403 || res.status === 404) && isGhOrigin) {
+      const tk = await getToken();
+      if (tk) {
+        res = await fetch(currentUrl.toString(), {
+          method: 'GET',
+          headers: { ...headers, Authorization: `Bearer ${tk}` },
+          redirect: 'manual',
+        });
+      }
+    }
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) throw new Error('图片重定向缺少目标地址');
+      const next = isAllowedGitHubImageUrl(new URL(loc, currentUrl).toString(), { allowRedirectCdn: true });
+      if (!next) throw new Error('图片重定向目标不在允许域名范围内');
+      currentUrl = next;
+      continue;
+    }
+    break;
+  }
+
+  if (!res || !res.ok) throw new Error(`图片加载失败 (HTTP ${res?.status || 'ERR'})`);
+  const contentType = (res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (!IMAGE_ALLOWED_MIME.test(contentType)) throw new Error(`不支持的图片格式：${contentType || 'unknown'}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > 5 * 1024 * 1024) throw new Error('图片超过 5MB 限制');
+  const value = { ok: true, contentType, dataUrl: `data:${contentType};base64,${buf.toString('base64')}` };
+  imageCache.set(cacheKey, { value, expiresAt: Date.now() + 600_000 });
+  if (imageCache.size > 30) imageCache.delete(imageCache.keys().next().value);
+  return value;
 }
