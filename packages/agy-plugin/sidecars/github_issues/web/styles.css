@@ -1,13 +1,13 @@
 :host, :root {
   color-scheme: light dark;
-  --pp-bg: var(--color-background-primary, var(--background, var(--dsw-alias-bg-1, #141416)));
-  --pp-surface: var(--color-background-secondary, var(--card, var(--dsw-alias-bg-2, #1b1b1e)));
-  --pp-surface-2: var(--secondary, var(--dsw-alias-bg-3, #232328));
-  --pp-surface-hover: var(--dsw-alias-bg-hover-1, #2b2b32);
-  --pp-border: var(--color-border-primary, var(--border, var(--dsw-alias-border-1, rgba(255, 255, 255, 0.09))));
-  --pp-border-strong: rgba(255, 255, 255, 0.16);
-  --pp-text: var(--color-text-primary, var(--foreground, var(--dsw-alias-text-1, #ececef)));
-  --pp-text-muted: var(--color-text-secondary, var(--muted-foreground, var(--dsw-alias-text-2, #8e8e98)));
+  --pp-bg: var(--color-background-primary, var(--background, var(--dsw-alias-bg-base, #141416)));
+  --pp-surface: var(--color-background-secondary, var(--card, var(--dsw-alias-bg-layer-1, #1b1b1e)));
+  --pp-surface-2: var(--secondary, var(--dsw-alias-bg-layer-2, #232328));
+  --pp-surface-hover: var(--dsw-alias-interactive-bg-hover, #2b2b32);
+  --pp-border: var(--color-border-primary, var(--border, var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.09))));
+  --pp-border-strong: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.16));
+  --pp-text: var(--color-text-primary, var(--foreground, var(--dsw-alias-label-primary, #ececef)));
+  --pp-text-muted: var(--color-text-secondary, var(--muted-foreground, var(--dsw-alias-label-secondary, #8e8e98)));
   --pp-primary-bg: #f4f4f5;
   --pp-primary-fg: #111113;
   --pp-primary-hover: #ffffff;

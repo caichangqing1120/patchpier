@@ -19,55 +19,63 @@ async function api(path, payload) {
 }
 
 function createPanelComponent(ctx, main) {
-  return function PatchPier({ sessionId: activeId }) {
+  return function PatchPier(props = {}) {
+    const activeId = props?.sessionId;
     const container = useRef(null);
     const activeIdRef = useRef(activeId);
     activeIdRef.current = activeId;
     useEffect(() => {
+      if (!container.current) return;
       const shadow = container.current.shadowRoot || container.current.attachShadow({ mode: 'open' });
       const root = document.createElement('main');
       shadow.replaceChildren(Object.assign(document.createElement('style'), { textContent: styles }), root);
-      const sessions = ctx.sessions?.list;
-      const snapshot = () => sessions?.getSnapshot?.()?.byId || {};
-      const open = id => ctx.uiWorkspace?.openSession?.(id);
-      const watched = new Map();
-      const unsubscribe = sessions?.subscribe?.(() => {
-        for (const [runId, entry] of watched) {
-          const { task, refresh, fail } = entry;
-          const row = snapshot()[task.sessionId];
-          if (!row) continue;
-          if (row.running) entry.started = true;
-          if (!entry.started || row.running !== false) continue;
-          watched.delete(runId);
-          api('/tasks/report-stage', { taskId: task.taskId, runId, repo: task.repo, kind: task.kind, number: task.number,
-            sessionId: task.sessionId, operation: task.operation, outcome: task.operation === 'push' ? 'unknown' : 'succeeded' })
-            .then(refresh).catch(fail);
-        }
-      });
-      return mountPanel(root, {
-        api, open, dock: main && ctx.sidebarRight?.openTab ? () => ctx.sidebarRight.openTab(TAB_KIND) : undefined,
-        paths: () => [snapshot()[activeIdRef.current]?.cwd].filter(Boolean),
-        observe(tasks, refresh, fail) {
-          for (const task of tasks) {
-            if (task.historical || !task.sessionId || !['running', 'pushing'].includes(task.status)) watched.delete(task.runId);
-            else if (!watched.has(task.runId)) watched.set(task.runId, { task, refresh, fail, started: snapshot()[task.sessionId]?.running });
+      try {
+        const sessions = ctx.sessions?.list;
+        const snapshot = () => sessions?.getSnapshot?.()?.byId || {};
+        const open = id => ctx.uiWorkspace?.openSession?.(id);
+        const watched = new Map();
+        const unsubscribe = sessions?.subscribe?.(() => {
+          for (const [runId, entry] of watched) {
+            const { task, refresh, fail } = entry;
+            const row = snapshot()[task.sessionId];
+            if (!row) continue;
+            if (row.running) entry.started = true;
+            if (!entry.started || row.running !== false) continue;
+            watched.delete(runId);
+            api('/tasks/report-stage', { taskId: task.taskId, runId, repo: task.repo, kind: task.kind, number: task.number,
+              sessionId: task.sessionId, operation: task.operation, outcome: task.operation === 'push' ? 'unknown' : 'succeeded' })
+              .then(refresh).catch(fail);
           }
-        },
-        async send(prepared) {
-          if (prepared.sessionId && !snapshot()[prepared.sessionId]) throw new Error('原会话不存在');
-          const sessionId = prepared.sessionId || await ctx.sessions.create(prepared.localPath ? { cwd: prepared.localPath } : {});
-          if (!sessionId) throw new Error('未确认会话');
-          if (!prepared.sessionId && ctx.remote.session.rename) await ctx.remote.session.rename({ sessionId, title: prepared.title });
-          open(sessionId);
-          const response = await ctx.remote.session.prompt({ requestId: crypto.randomUUID(), sessionId, mode: 'queue',
-            content: [{ type: 'text', text: prepared.message || prepared.prompt }], clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone });
-          if (response?.ok === false) throw new Error(response.error?.message || '投递失败');
-          return { delivered: true, sessionId };
-        },
-        dispose: () => unsubscribe?.(),
-      });
+        });
+        return mountPanel(root, {
+          api, open, dock: main && ctx.sidebarRight?.openTab ? () => ctx.sidebarRight.openTab(TAB_KIND) : undefined,
+          paths: () => [snapshot()[activeIdRef.current]?.cwd].filter(Boolean),
+          observe(tasks, refresh, fail) {
+            for (const task of tasks) {
+              if (task.historical || !task.sessionId || !['running', 'pushing'].includes(task.status)) watched.delete(task.runId);
+              else if (!watched.has(task.runId)) watched.set(task.runId, { task, refresh, fail, started: snapshot()[task.sessionId]?.running });
+            }
+          },
+          async send(prepared) {
+            if (prepared.sessionId && !snapshot()[prepared.sessionId]) throw new Error('原会话不存在');
+            const sessionId = prepared.sessionId || await ctx.sessions.create(prepared.localPath ? { cwd: prepared.localPath } : {});
+            if (!sessionId) throw new Error('未确认会话');
+            if (!prepared.sessionId && ctx.remote.session.rename) await ctx.remote.session.rename({ sessionId, title: prepared.title });
+            open(sessionId);
+            const response = await ctx.remote.session.prompt({ requestId: crypto.randomUUID(), sessionId, mode: 'queue',
+              content: [{ type: 'text', text: prepared.message || prepared.prompt }], clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone });
+            if (response?.ok === false) throw new Error(response.error?.message || '投递失败');
+            return { delivered: true, sessionId };
+          },
+          dispose: () => unsubscribe?.(),
+        });
+      } catch (err) {
+        root.style.padding = '16px';
+        root.style.color = '#f87171';
+        root.textContent = `PatchPier 初始化失败：${err?.message || String(err)}`;
+      }
     }, []);
-    return <div ref={container} style={{ height: '100%', overflow: 'auto' }} />;
+    return <div ref={container} style={{ width: '100%', height: '100%', flex: '1 1 0%', minWidth: 0, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }} />;
   };
 }
 

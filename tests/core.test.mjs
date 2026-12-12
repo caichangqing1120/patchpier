@@ -920,3 +920,28 @@ test('Contributor cannot solve an issue already assigned to others, while self-a
   assert.equal(allowed.allowedActions.solve, true);
   assert.equal(allowed.allowedActions.assignedToOthers, false);
 });
+
+test('DSH client bundle exports slots injection and renders main slot safely with or without props', () => {
+  const code = readFileSync('packages/dsh-plugin/bundle/client.js', 'utf8');
+  let loaded;
+  const prevWindow = globalThis.window;
+  globalThis.window = { __ModuleLoader__: { load(m) { loaded = m; } } };
+  try {
+    new Function(code)();
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+  const reactStub = { createElement: (t, p, ...c) => ({ t, p, c }), useRef: v => ({ current: v }), useEffect: () => {} };
+  const mod = loaded.factory(name => (name === 'react' ? { default: reactStub, ...reactStub } : {}));
+  assert.deepEqual(mod.inject, ['slots']);
+  const slots = {};
+  mod.apply({
+    slots: { inject: (_name, fn) => fn(), register: (meta, comp) => { slots[meta.name] = comp; } },
+    inject: () => {},
+  });
+  const noProps = slots.main();
+  assert.equal(noProps.t, 'div');
+  assert.equal(noProps.p.style.width, '100%');
+  assert.equal(slots.main({ sessionId: 's1' }).t, 'div');
+});
