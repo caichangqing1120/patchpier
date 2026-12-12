@@ -936,10 +936,23 @@ test('DSH client bundle exports slots injection and renders main slot safely wit
   const mod = loaded.factory(name => (name === 'react' ? { default: reactStub, ...reactStub } : {}));
   assert.deepEqual(mod.inject, ['slots']);
   const slots = {};
-  mod.apply({
+  const injectedNames = [];
+  const strictCtx = new Proxy({
     slots: { inject: (_name, fn) => fn(), register: (meta, comp) => { slots[meta.name] = comp; } },
-    inject: () => {},
+    inject: (names, fn) => {
+      injectedNames.push(...names);
+      if (names.length === 1) fn({ [names[0]]: {}, effect: () => {} });
+    },
+  }, {
+    get(target, prop) {
+      if (['sessions', 'remote', 'uiWorkspace', 'sidebarRight'].includes(prop)) {
+        throw new Error(`cannot get property "${String(prop)}" without inject`);
+      }
+      return target[prop];
+    },
   });
+  mod.apply(strictCtx);
+  for (const svc of ['sessions', 'remote', 'uiWorkspace', 'sidebarRight']) assert.ok(injectedNames.includes(svc));
   const noProps = slots.main();
   assert.equal(noProps.t, 'div');
   assert.equal(noProps.p.style.width, '100%');

@@ -18,7 +18,28 @@ async function api(path, payload) {
   return data;
 }
 
-function createPanelComponent(ctx, main) {
+function makeServiceAccessor(ctx) {
+  const bag = {};
+  for (const name of ['sessions', 'remote', 'uiWorkspace', 'sidebarRight']) {
+    try {
+      ctx.inject?.([name], (child) => {
+        bag[name] = child[name];
+        child.effect?.(() => () => {
+          if (bag[name] === child[name]) bag[name] = undefined;
+        });
+      });
+    } catch {}
+  }
+  return function getService(name) {
+    if (bag[name]) return bag[name];
+    try { const v = ctx?.get?.(name); if (v) return v; } catch {}
+    try { const v = ctx?.reflect?.get?.(name, false); if (v) return v; } catch {}
+    try { if (ctx?.[name]) return ctx[name]; } catch {}
+    return undefined;
+  };
+}
+
+function createPanelComponent(ctx, getService, main) {
   return function PatchPier(props = {}) {
     const activeId = props?.sessionId;
     const container = useRef(null);
@@ -30,11 +51,10 @@ function createPanelComponent(ctx, main) {
       const root = document.createElement('main');
       shadow.replaceChildren(Object.assign(document.createElement('style'), { textContent: styles }), root);
       try {
-        const sessions = ctx.sessions?.list;
-        const snapshot = () => sessions?.getSnapshot?.()?.byId || {};
-        const open = id => ctx.uiWorkspace?.openSession?.(id);
+        const snapshot = () => getService('sessions')?.list?.getSnapshot?.()?.byId || {};
+        const open = id => getService('uiWorkspace')?.openSession?.(id);
         const watched = new Map();
-        const unsubscribe = sessions?.subscribe?.(() => {
+        const unsubscribe = getService('sessions')?.list?.subscribe?.(() => {
           for (const [runId, entry] of watched) {
             const { task, refresh, fail } = entry;
             const row = snapshot()[task.sessionId];
@@ -47,8 +67,10 @@ function createPanelComponent(ctx, main) {
               .then(refresh).catch(fail);
           }
         });
+        const sidebarRight = getService('sidebarRight');
         return mountPanel(root, {
-          api, open, dock: main && ctx.sidebarRight?.openTab ? () => ctx.sidebarRight.openTab(TAB_KIND) : undefined,
+          api, open,
+          dock: main && sidebarRight?.openTab ? () => getService('sidebarRight')?.openTab?.(TAB_KIND) : undefined,
           paths: () => [snapshot()[activeIdRef.current]?.cwd].filter(Boolean),
           observe(tasks, refresh, fail) {
             for (const task of tasks) {
@@ -57,12 +79,15 @@ function createPanelComponent(ctx, main) {
             }
           },
           async send(prepared) {
+            const sessionsSvc = getService('sessions');
+            const remoteSvc = getService('remote');
+            if (!sessionsSvc?.create || !remoteSvc?.session?.prompt) throw new Error('DSH 会话服务暂不可用');
             if (prepared.sessionId && !snapshot()[prepared.sessionId]) throw new Error('原会话不存在');
-            const sessionId = prepared.sessionId || await ctx.sessions.create(prepared.localPath ? { cwd: prepared.localPath } : {});
+            const sessionId = prepared.sessionId || await sessionsSvc.create(prepared.localPath ? { cwd: prepared.localPath } : {});
             if (!sessionId) throw new Error('未确认会话');
-            if (!prepared.sessionId && ctx.remote.session.rename) await ctx.remote.session.rename({ sessionId, title: prepared.title });
+            if (!prepared.sessionId && remoteSvc.session.rename) await remoteSvc.session.rename({ sessionId, title: prepared.title });
             open(sessionId);
-            const response = await ctx.remote.session.prompt({ requestId: crypto.randomUUID(), sessionId, mode: 'queue',
+            const response = await remoteSvc.session.prompt({ requestId: crypto.randomUUID(), sessionId, mode: 'queue',
               content: [{ type: 'text', text: prepared.message || prepared.prompt }], clientTimeZone: Intl.DateTimeFormat().resolvedOptions().timeZone });
             if (response?.ok === false) throw new Error(response.error?.message || '投递失败');
             return { delivered: true, sessionId };
@@ -82,6 +107,7 @@ function createPanelComponent(ctx, main) {
 export const inject = ['slots'];
 
 export function apply(ctx) {
+  const getService = makeServiceAccessor(ctx);
   const icon = () => (
     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-label="PatchPier">
       <circle cx="12" cy="5" r="2.5" />
@@ -92,11 +118,11 @@ export function apply(ctx) {
   );
   const title = () => 'PatchPier';
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: TAB_KIND, order: 22, label: title }, icon));
-  ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: TAB_KIND }, createPanelComponent(ctx, true)));
+  ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: TAB_KIND }, createPanelComponent(ctx, getService, true)));
   ctx.inject(['sidebarRightTabs', 'sidebarRight'], context => {
     context.effect(() => context.sidebarRightTabs.register({ id: TAB_ID, kind: TAB_KIND, priority: 'extension', title, keepMounted: true,
       guide: [{ id: TAB_KIND, order: 25, title, description: () => 'From issue to shipped.', icon }] }));
     context.effect(() => context.slots.inject('sidebar.right.pane.tab', () =>
-      context.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID }, createPanelComponent(ctx, false))));
+      context.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID }, createPanelComponent(ctx, getService, false))));
   });
 }
