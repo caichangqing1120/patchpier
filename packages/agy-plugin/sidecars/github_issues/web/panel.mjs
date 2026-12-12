@@ -745,7 +745,8 @@ export function mountPanel(root, host) {
     setPickerOpen(!pickerOpen);
   };
   const onDocClick = (e) => {
-    if (pickerOpen && !pickerWrap.contains(e.target)) setPickerOpen(false);
+    const inside = e.composedPath?.().includes(pickerWrap) || pickerWrap.contains(e.target);
+    if (pickerOpen && !inside) setPickerOpen(false);
   };
   document.addEventListener('click', onDocClick);
 

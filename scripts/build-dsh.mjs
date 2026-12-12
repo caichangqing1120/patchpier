@@ -108,6 +108,10 @@ async function main() {
   if (typeof hostMod.apply !== 'function' || !Array.isArray(hostMod.inject)) {
     throw new Error('host.js must export apply() and inject[]');
   }
+  const clientSrc = await readFile(clientOut, 'utf8');
+  if (!clientSrc.includes('inject') || !clientSrc.includes('"slots"')) {
+    throw new Error('client.js must export inject = ["slots"]');
+  }
 
   console.log(`Built ${CLIENT_ID} & agy core bundle successfully:`);
   console.log(`  agy core  -> ${agyCoreOut}`);
