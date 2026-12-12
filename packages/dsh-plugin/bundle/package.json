@@ -1,0 +1,31 @@
+{
+  "name": "dsh-github-issues",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "GitHub Issue & PR workflow panel for DeepSeek Harness: one-click solve sessions and Motty-style push, reply & auto-close.",
+  "exports": {
+    ".": "./host.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "host.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [],
+      "external": ["react-dom"]
+    }
+  }
+}

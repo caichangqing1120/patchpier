@@ -1,0 +1,12 @@
+{
+  "name": "github-issues",
+  "displayName": "GitHub Issue",
+  "description": "GitHub Issue & PR side-pane workflow: browse issues and PRs across repositories, launch a dedicated solve conversation in one click, and push, reply in Motty (t8y2) style, and auto-close with one button.",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 GitHub Issue 面板查看当前仓库的未关闭 Issue",
+    "按 Motty 风格帮我推送改动、回复并关闭当前 Issue",
+    "添加 t8y2/motty 到 GitHub Issue 面板列表"
+  ]
+}

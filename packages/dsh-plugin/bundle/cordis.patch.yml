@@ -1,0 +1,4 @@
+- insert:
+    - id: github-issues
+      name: dsh-github-issues
+      config: {}

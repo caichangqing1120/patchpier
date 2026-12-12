@@ -1,0 +1,24 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "GitHub Issue",
+  "description": "GitHub Issue & PR workflow panel: browse repos, launch dedicated solve conversations, and push, reply in Motty style, and auto-close.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": true
+  },
+  "sandbox": {
+    "disable_sandbox": true
+  },
+  "ui_config": {
+    "display_name": "GitHub Issue",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "GitHub Issue"
+      }
+    ]
+  }
+}

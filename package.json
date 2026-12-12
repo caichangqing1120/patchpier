@@ -1,0 +1,20 @@
+{
+  "name": "github-issues-plugin",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Cross-host GitHub Issue & PR workflow plugin for Antigravity and DeepSeek Harness (dsh) with one-click solve sessions and Motty-style push & reply.",
+  "scripts": {
+    "build:dsh": "node scripts/build-dsh.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "verify": "npm run build:dsh && npm test"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "esbuild": "^0.28.2"
+  }
+}
