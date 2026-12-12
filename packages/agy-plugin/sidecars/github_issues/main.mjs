@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
 import { createGithubIssuesApi, routes } from './core.bundle.mjs';
@@ -9,6 +9,29 @@ const WEB_DIR = join(__dirname, 'web');
 
 const LS_ADDR = process.env.ANTIGRAVITY_LS_ADDRESS || 'localhost:5387';
 const CSRF_TOKEN = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
+
+function normPath(raw) {
+  let v = String(raw || '').trim();
+  if (!v) return '';
+  if (v.startsWith('file://')) {
+    try { v = fileURLToPath(v); } catch { return ''; }
+  }
+  return resolve(v).replace(/\/+$/, '') || '/';
+}
+
+function isRealProjectId(id) {
+  const s = String(id || '').trim();
+  return !!s && !/^github-issues\/github_issues$/i.test(s);
+}
+
+function pathMatchesWorkspaces(localPath, workspacePaths = []) {
+  const target = normPath(localPath);
+  if (!target) return false;
+  return (Array.isArray(workspacePaths) ? workspacePaths : []).some((w) => {
+    const root = normPath(w);
+    return !!root && (target === root || target.startsWith(root + '/'));
+  });
+}
 
 async function callConversationService(method, body) {
   const res = await fetch(`http://${LS_ADDR}/product.v1.ConversationService/${method}`, {
@@ -51,8 +74,23 @@ const hostHooks = {
     return out;
   },
 
-  async startSolveSession({ title, prompt, projectId, repo, kind, number }) {
-    const resolvedProjectId = projectId || sidecar.config?.projectId || '';
+  async startSolveSession({ title, prompt, projectId, cwd, currentProjectId, currentWorkspacePaths, repo, kind, number }) {
+    let resolvedProjectId = '';
+    if (isRealProjectId(projectId)) {
+      resolvedProjectId = String(projectId).trim();
+    } else if (cwd) {
+      const remembered = api.store.resolveAgyProject(cwd);
+      if (remembered) {
+        resolvedProjectId = remembered;
+      } else if (isRealProjectId(currentProjectId) && pathMatchesWorkspaces(cwd, currentWorkspacePaths)) {
+        resolvedProjectId = String(currentProjectId).trim();
+        api.store.rememberAgyProject([cwd], resolvedProjectId);
+      }
+    } else if (isRealProjectId(currentProjectId)) {
+      resolvedProjectId = String(currentProjectId).trim();
+    } else if (isRealProjectId(sidecar.config?.projectId)) {
+      resolvedProjectId = String(sidecar.config.projectId).trim();
+    }
     try {
       const payload = {
         title,
@@ -80,9 +118,17 @@ const hostHooks = {
     return { sessionId: id };
   },
 
-  async sendSessionMessage({ sessionId, message, projectId }) {
-    const resolvedProjectId = projectId || sidecar.config?.projectId || '';
-    const result = await sidecar.sendMessage(sessionId, message, { projectId: resolvedProjectId });
+  async sendSessionMessage({ sessionId, message, projectId, cwd }) {
+    let resolvedProjectId = isRealProjectId(projectId) ? String(projectId).trim() : '';
+    if (!resolvedProjectId && cwd) resolvedProjectId = api.store.resolveAgyProject(cwd);
+    if (!resolvedProjectId) {
+      try {
+        const conv = await callConversationService('GetConversation', { conversationId: sessionId });
+        const pid = conv?.metadata?.projectId || conv?.conversation?.metadata?.projectId || '';
+        if (isRealProjectId(pid)) resolvedProjectId = pid;
+      } catch {}
+    }
+    const result = await sidecar.sendMessage(sessionId, message, { projectId: resolvedProjectId || undefined });
     if (result?.ok === false) throw new Error(result.error?.message || '消息投递失败');
     return { ok: true };
   },

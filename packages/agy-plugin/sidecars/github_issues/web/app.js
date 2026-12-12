@@ -1059,7 +1059,7 @@
     async function dispatch(path, ref, task) {
       const push = path === "/push-reply";
       const preview = host.preview?.(push, task) || false;
-      const workspacePaths = path === "/solve" ? await host.paths?.() || [] : void 0;
+      const workspacePaths = !push ? await host.paths?.() || [] : void 0;
       const prepared = await api(path, { ...ref, preview, workspacePaths, retry: push && task?.status === "failed" });
       const text = prepared.message || prepared.prompt;
       if (preview) {
@@ -1315,12 +1315,23 @@ ${task.statusShort || "\u5DE5\u4F5C\u533A\u5E72\u51C0"}`));
       paths: () => sidecar?.getWorkspaceUris?.(),
       open: (id) => sidecar?.ui?.toggleConversation?.(id),
       async api(path, payload) {
-        if (["/solve", "/verify", "/push-reply"].includes(path) && sidecar?.conversationId && sidecar.agent?.getConversationMetadata) {
+        if (["/bootstrap", "/solve", "/verify", "/push-reply"].includes(path)) {
           try {
-            const { response: response2 } = await sidecar.agent.getConversationMetadata(sidecar.conversationId);
-            const meta = response2?.conversationMetadata?.metadata || response2?.conversation_metadata?.metadata;
-            payload.projectId = meta?.projectId || meta?.project_id;
+            const uris = await sidecar?.getWorkspaceUris?.();
+            if (Array.isArray(uris) && uris.length) payload.currentWorkspacePaths = uris;
           } catch {
+          }
+          if (sidecar?.conversationId && sidecar.agent?.getConversationMetadata) {
+            try {
+              const { response: response2 } = await sidecar.agent.getConversationMetadata(sidecar.conversationId);
+              const meta = response2?.conversationMetadata?.metadata || response2?.conversation_metadata?.metadata;
+              const pid = meta?.projectId || meta?.project_id || "";
+              if (pid && !/^github-issues\/github_issues$/i.test(pid)) {
+                payload.currentProjectId = pid;
+                if (path === "/push-reply") payload.projectId = pid;
+              }
+            } catch {
+            }
           }
         }
         const response = await (sidecar?.fetch || fetch)("/api" + path, {

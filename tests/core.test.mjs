@@ -958,3 +958,12 @@ test('DSH client bundle exports slots injection and renders main slot safely wit
   assert.equal(noProps.p.style.width, '100%');
   assert.equal(slots.main({ sessionId: 's1' }).t, 'div');
 });
+
+test('PluginStateStore remembers and resolves Antigravity projects by localPath while ignoring sidecar projectId', (context) => {
+  const store = new PluginStateStore(join(temp(context), 'agy-proj.json'));
+  store.rememberAgyProject(['file:///tmp/workspace/viva'], 'proj-viva-1');
+  store.rememberAgyProject(['/tmp/workspace/viva'], 'github-issues/github_issues');
+  assert.equal(store.resolveAgyProject('/tmp/workspace/viva'), 'proj-viva-1');
+  assert.equal(store.resolveAgyProject('/tmp/workspace/viva/sub/pkg'), 'proj-viva-1');
+  assert.equal(store.resolveAgyProject('/tmp/workspace/other'), '');
+});

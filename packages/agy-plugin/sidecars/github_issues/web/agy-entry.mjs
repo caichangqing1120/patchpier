@@ -8,12 +8,22 @@ function start() {
     paths: () => sidecar?.getWorkspaceUris?.(),
     open: id => sidecar?.ui?.toggleConversation?.(id),
     async api(path, payload) {
-      if (['/solve', '/verify', '/push-reply'].includes(path) && sidecar?.conversationId && sidecar.agent?.getConversationMetadata) {
+      if (['/bootstrap', '/solve', '/verify', '/push-reply'].includes(path)) {
         try {
-          const { response } = await sidecar.agent.getConversationMetadata(sidecar.conversationId);
-          const meta = response?.conversationMetadata?.metadata || response?.conversation_metadata?.metadata;
-          payload.projectId = meta?.projectId || meta?.project_id;
+          const uris = await sidecar?.getWorkspaceUris?.();
+          if (Array.isArray(uris) && uris.length) payload.currentWorkspacePaths = uris;
         } catch {}
+        if (sidecar?.conversationId && sidecar.agent?.getConversationMetadata) {
+          try {
+            const { response } = await sidecar.agent.getConversationMetadata(sidecar.conversationId);
+            const meta = response?.conversationMetadata?.metadata || response?.conversation_metadata?.metadata;
+            const pid = meta?.projectId || meta?.project_id || '';
+            if (pid && !/^github-issues\/github_issues$/i.test(pid)) {
+              payload.currentProjectId = pid;
+              if (path === '/push-reply') payload.projectId = pid;
+            }
+          } catch {}
+        }
       }
       const response = await (sidecar?.fetch || fetch)('/api' + path, {
         method: 'POST',

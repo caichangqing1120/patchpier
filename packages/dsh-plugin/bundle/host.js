@@ -842,7 +842,24 @@ async function fetchGitHubImage(rawUrl) {
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync as existsSync2, mkdirSync, openSync, readFileSync as readFileSync2, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir as homedir2 } from "node:os";
-import { dirname as dirname2, extname, join as join2 } from "node:path";
+import { dirname as dirname2, extname, join as join2, resolve } from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
+function normalizeFsPath(raw) {
+  let value = String(raw || "").trim();
+  if (!value) return "";
+  if (value.startsWith("file://")) {
+    try {
+      value = fileURLToPath2(value);
+    } catch {
+      return "";
+    }
+  }
+  return resolve(value).replace(/\/+$/, "") || "/";
+}
+function isRealAgyProjectId(id) {
+  const s = String(id || "").trim();
+  return !!s && !/^github-issues\/github_issues$/i.test(s);
+}
 var DEFAULT_STATE_PATH = join2(homedir2(), ".config", "github-issue-pilot", "state.json");
 var defaults = { roleMode: "auto", replyStyleId: "", forkRepo: "" };
 function makeTaskKey(platform, repo, kind, number, viewer = "", host2 = "github.com") {
@@ -870,11 +887,13 @@ function parseState(text, legacy) {
     defaultReplyStyleId: "motty",
     customReplyStyles: [],
     recentRemoteRepos: [],
+    agyProjects: {},
     ...data,
     version: 2
   };
   state.selectedRepos ??= state.selectedRepo ? [state.selectedRepo] : [];
   if (!Array.isArray(state.recentRemoteRepos)) state.recentRemoteRepos = [];
+  if (!record(state.agyProjects)) state.agyProjects = {};
   if (![state.repos, state.selectedRepos, state.customReplyStyles].every(Array.isArray) || ![state.tasks, state.localPaths, state.targetVersions, state.repoConfigs, state.repoMetaCache].every(record) || ![...state.repos, ...state.selectedRepos].every(isValidRepoSlug) || !Object.values(state.tasks).every(record)) {
     throw new Error("\u72B6\u6001\u6587\u4EF6\u683C\u5F0F\u9519\u8BEF");
   }
@@ -1020,6 +1039,34 @@ var PluginStateStore = class {
       }
       state.recentRemoteRepos = merged;
     });
+  }
+  rememberAgyProject(paths = [], projectId = "") {
+    if (!isRealAgyProjectId(projectId)) return this.load();
+    const cleaned = (Array.isArray(paths) ? paths : [paths]).map(normalizeFsPath).filter(Boolean);
+    if (!cleaned.length) return this.load();
+    return this.update((state) => {
+      state.agyProjects ??= {};
+      for (const p of cleaned) state.agyProjects[p] = String(projectId).trim();
+    });
+  }
+  resolveAgyProject(localPath) {
+    const target = normalizeFsPath(localPath);
+    if (!target) return "";
+    const map = this.load().agyProjects || {};
+    let bestPath = "";
+    let bestId = "";
+    for (const [root, id] of Object.entries(map)) {
+      if (!isRealAgyProjectId(id)) continue;
+      const normRoot = normalizeFsPath(root);
+      if (!normRoot) continue;
+      const exact = target === normRoot;
+      const child = target.startsWith(normRoot + "/");
+      if ((exact || child) && normRoot.length > bestPath.length) {
+        bestPath = normRoot;
+        bestId = String(id).trim();
+      }
+    }
+    return bestId;
   }
   setRepoConfig(input, { localPath, targetVersion, roleMode, replyStyleId, forkRepo }) {
     const repo = slugOf(input);
@@ -1514,7 +1561,7 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
   }
   async function prepare(input, operation) {
     let data = await detailFor(input, { fresh: false });
-    if (operation === "solve" && !data.localPath && !data.localPaths?.[data.repo]) {
+    if (!data.localPath && !data.localPaths?.[data.repo]) {
       const extraRoots = Object.values(data.localPaths || {}).filter(Boolean).map((p) => dirname3(p));
       const found = await findLocalReposForSlug({
         repo: data.repo,
@@ -1559,10 +1606,10 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
       else Object.assign(task, { status: "failed", lastError: input.error || "\u6295\u9012\u5931\u8D25" });
     });
   }
-  async function deliver(task, prepared, projectId) {
+  async function deliver(task, prepared, projectId, context = {}) {
     const push = task.operation === "push";
     const hook = push ? hostHooks.sendSessionMessage : hostHooks.startSolveSession;
-    const payload = { ...prepared, task, sessionId: task.sessionId, cwd: task.localPath, projectId };
+    const payload = { ...prepared, task, sessionId: task.sessionId, cwd: task.localPath, projectId, ...context };
     if (!hook) return { ...payload, ok: true, clientManaged: true };
     let response;
     try {
@@ -1617,7 +1664,13 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
       if (!previous?.historical && (["dispatching", "running", "pushing"].includes(previous?.status) || previous?.operation === "push" && ["unknown", "pr_submitted"].includes(previous.status))) throw new Error("\u4EFB\u52A1\u6B63\u5728\u6267\u884C\u6216\u9700\u8981\u6838\u67E5\u8FDC\u7AEF");
       state.tasks[id] = task;
     });
-    return deliver(task, { ...prepared, prompt: prepared.prompt + callback(task) }, input.projectId);
+    if (input.currentProjectId && input.currentWorkspacePaths?.length) {
+      store.rememberAgyProject(input.currentWorkspacePaths, input.currentProjectId);
+    }
+    return deliver(task, { ...prepared, prompt: prepared.prompt + callback(task) }, input.projectId, {
+      currentProjectId: input.currentProjectId || "",
+      currentWorkspacePaths: input.currentWorkspacePaths || input.workspacePaths || []
+    });
   }
   async function reportStageResult(input) {
     const viewer = await identity(input);
@@ -1828,7 +1881,8 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
     reportStageResult,
     triggerPushReply,
     directReplyAndClose,
-    async getBootstrap({ workspacePaths = [] } = {}) {
+    async getBootstrap({ workspacePaths = [], currentProjectId = "" } = {}) {
+      if (currentProjectId && workspacePaths.length) store.rememberAgyProject(workspacePaths, currentProjectId);
       const auth = await checkGhAuth(true);
       if (!auth.ok || !auth.login) {
         const state2 = store.load();
@@ -2017,7 +2071,7 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 function readJsonBody(req) {
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve2, reject) => {
     let total = 0;
     const chunks = [];
     req.on("data", (chunk) => {
@@ -2031,12 +2085,12 @@ function readJsonBody(req) {
     });
     req.on("end", () => {
       if (chunks.length === 0) {
-        resolve({});
+        resolve2({});
         return;
       }
       try {
         const raw = Buffer.concat(chunks).toString("utf8");
-        resolve(raw.trim() ? JSON.parse(raw) : {});
+        resolve2(raw.trim() ? JSON.parse(raw) : {});
       } catch {
         reject(new Error("Invalid JSON request body"));
       }

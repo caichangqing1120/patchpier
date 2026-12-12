@@ -1101,7 +1101,7 @@ function mountPanel(root, host) {
   async function dispatch(path, ref, task) {
     const push = path === "/push-reply";
     const preview = host.preview?.(push, task) || false;
-    const workspacePaths = path === "/solve" ? await host.paths?.() || [] : void 0;
+    const workspacePaths = !push ? await host.paths?.() || [] : void 0;
     const prepared = await api2(path, { ...ref, preview, workspacePaths, retry: push && task?.status === "failed" });
     const text = prepared.message || prepared.prompt;
     if (preview) {

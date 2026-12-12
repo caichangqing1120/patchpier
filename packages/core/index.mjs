@@ -166,7 +166,7 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
 
   async function prepare(input, operation) {
     let data = await detailFor(input, { fresh: false });
-    if (operation === 'solve' && !data.localPath && !data.localPaths?.[data.repo]) {
+    if (!data.localPath && !data.localPaths?.[data.repo]) {
       const extraRoots = Object.values(data.localPaths || {}).filter(Boolean).map(p => dirname(p));
       const found = await gh.findLocalReposForSlug({
         repo: data.repo,
@@ -215,10 +215,10 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
     });
   }
 
-  async function deliver(task, prepared, projectId) {
+  async function deliver(task, prepared, projectId, context = {}) {
     const push = task.operation === 'push';
     const hook = push ? hostHooks.sendSessionMessage : hostHooks.startSolveSession;
-    const payload = { ...prepared, task, sessionId: task.sessionId, cwd: task.localPath, projectId };
+    const payload = { ...prepared, task, sessionId: task.sessionId, cwd: task.localPath, projectId, ...context };
     if (!hook) return { ...payload, ok: true, clientManaged: true };
     let response;
     try {
@@ -250,7 +250,13 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
         (previous?.operation === 'push' && ['unknown', 'pr_submitted'].includes(previous.status)))) throw new Error('任务正在执行或需要核查远端');
       state.tasks[id] = task;
     });
-    return deliver(task, { ...prepared, prompt: prepared.prompt + callback(task) }, input.projectId);
+    if (input.currentProjectId && input.currentWorkspacePaths?.length) {
+      store.rememberAgyProject(input.currentWorkspacePaths, input.currentProjectId);
+    }
+    return deliver(task, { ...prepared, prompt: prepared.prompt + callback(task) }, input.projectId, {
+      currentProjectId: input.currentProjectId || '',
+      currentWorkspacePaths: input.currentWorkspacePaths || input.workspacePaths || [],
+    });
   }
 
   async function reportStageResult(input) {
@@ -443,7 +449,8 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
 
   return {
     store, ...styleApi(store), confirmDispatch, reportStageResult, triggerPushReply, directReplyAndClose,
-    async getBootstrap({ workspacePaths = [] } = {}) {
+    async getBootstrap({ workspacePaths = [], currentProjectId = '' } = {}) {
+      if (currentProjectId && workspacePaths.length) store.rememberAgyProject(workspacePaths, currentProjectId);
       const auth = await gh.checkGhAuth(true);
       if (!auth.ok || !auth.login) {
         const state = store.load();

@@ -1,8 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, extname, join } from 'node:path';
+import { dirname, extname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { normalizeRepoSlug, isValidRepoSlug } from './github.mjs';
+
+function normalizeFsPath(raw) {
+  let value = String(raw || '').trim();
+  if (!value) return '';
+  if (value.startsWith('file://')) {
+    try { value = fileURLToPath(value); } catch { return ''; }
+  }
+  return resolve(value).replace(/\/+$/, '') || '/';
+}
+
+function isRealAgyProjectId(id) {
+  const s = String(id || '').trim();
+  return !!s && !/^github-issues\/github_issues$/i.test(s);
+}
 
 export const DEFAULT_STATE_PATH = join(homedir(), '.config', 'github-issue-pilot', 'state.json');
 const defaults = { roleMode: 'auto', replyStyleId: '', forkRepo: '' };
@@ -23,9 +38,10 @@ function parseState(text, legacy) {
     throw new Error(`不支持的状态版本：${data?.version}`);
   }
   const state = { repos: [], selectedRepo: '', localPaths: {}, targetVersions: {}, tasks: {},
-    repoConfigs: {}, repoMetaCache: {}, defaultReplyStyleId: 'motty', customReplyStyles: [], recentRemoteRepos: [], ...data, version: 2 };
+    repoConfigs: {}, repoMetaCache: {}, defaultReplyStyleId: 'motty', customReplyStyles: [], recentRemoteRepos: [], agyProjects: {}, ...data, version: 2 };
   state.selectedRepos ??= state.selectedRepo ? [state.selectedRepo] : [];
   if (!Array.isArray(state.recentRemoteRepos)) state.recentRemoteRepos = [];
+  if (!record(state.agyProjects)) state.agyProjects = {};
   if (![state.repos, state.selectedRepos, state.customReplyStyles].every(Array.isArray) ||
       ![state.tasks, state.localPaths, state.targetVersions, state.repoConfigs, state.repoMetaCache].every(record) ||
       ![...state.repos, ...state.selectedRepos].every(isValidRepoSlug) || !Object.values(state.tasks).every(record)) {
@@ -173,6 +189,36 @@ export class PluginStateStore {
       }
       state.recentRemoteRepos = merged;
     });
+  }
+
+  rememberAgyProject(paths = [], projectId = '') {
+    if (!isRealAgyProjectId(projectId)) return this.load();
+    const cleaned = (Array.isArray(paths) ? paths : [paths]).map(normalizeFsPath).filter(Boolean);
+    if (!cleaned.length) return this.load();
+    return this.update(state => {
+      state.agyProjects ??= {};
+      for (const p of cleaned) state.agyProjects[p] = String(projectId).trim();
+    });
+  }
+
+  resolveAgyProject(localPath) {
+    const target = normalizeFsPath(localPath);
+    if (!target) return '';
+    const map = this.load().agyProjects || {};
+    let bestPath = '';
+    let bestId = '';
+    for (const [root, id] of Object.entries(map)) {
+      if (!isRealAgyProjectId(id)) continue;
+      const normRoot = normalizeFsPath(root);
+      if (!normRoot) continue;
+      const exact = target === normRoot;
+      const child = target.startsWith(normRoot + '/');
+      if ((exact || child) && normRoot.length > bestPath.length) {
+        bestPath = normRoot;
+        bestId = String(id).trim();
+      }
+    }
+    return bestId;
   }
 
   setRepoConfig(input, { localPath, targetVersion, roleMode, replyStyleId, forkRepo }) {
