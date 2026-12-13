@@ -16,10 +16,11 @@ function normalizeFsPath(raw) {
 
 function isRealAgyProjectId(id) {
   const s = String(id || '').trim();
-  return !!s && !/^patchpier\/patchpier$/i.test(s);
+  return !!s && !/^(patchpier\/patchpier|github-issues\/github_issues)$/i.test(s);
 }
 
 export const DEFAULT_STATE_PATH = join(homedir(), '.config', 'patchpier', 'state.json');
+const previousDir = join(homedir(), '.config', 'github-issue-pilot');
 const defaults = { roleMode: 'auto', replyStyleId: '', forkRepo: '' };
 
 export function makeTaskKey(platform, repo, kind, number, viewer = '', host = 'github.com') {
@@ -62,7 +63,7 @@ function slugOf(input) {
 }
 
 export class PluginStateStore {
-  constructor(path = process.env.PATCHPIER_STATE_PATH || DEFAULT_STATE_PATH, { lockTimeout = 2000 } = {}) {
+  constructor(path = process.env.PATCHPIER_STATE_PATH || process.env.GITHUB_ISSUES_STATE_PATH || DEFAULT_STATE_PATH, { lockTimeout = 2000 } = {}) {
     this.legacyPath = path;
     const ext = extname(path);
     this.filePath = path.slice(0, path.length - ext.length) + '.v2' + ext;
@@ -103,12 +104,16 @@ export class PluginStateStore {
     }
     try {
       let state;
+      const previous = this.legacyPath === DEFAULT_STATE_PATH && !existsSync(this.legacyPath);
+      const oldV2 = join(previousDir, 'state.v2.json');
+      const legacyPath = previous ? join(previousDir, 'state.json') : this.legacyPath;
       if (existsSync(this.filePath)) state = this.load();
-      else if (existsSync(this.legacyPath)) {
-        const original = readFileSync(this.legacyPath, 'utf8');
+      else if (previous && existsSync(oldV2)) state = parseState(readFileSync(oldV2, 'utf8'), false);
+      else if (existsSync(legacyPath)) {
+        const original = readFileSync(legacyPath, 'utf8');
         state = parseState(original, true);
         try {
-          writeFileSync(this.legacyPath + '.v1.bak', original, { flag: 'wx', mode: 0o600 });
+          writeFileSync(legacyPath + '.v1.bak', original, { flag: 'wx', mode: 0o600 });
         } catch (error) {
           if (error.code !== 'EEXIST') throw error;
         }

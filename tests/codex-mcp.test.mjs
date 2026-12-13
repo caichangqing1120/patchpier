@@ -23,9 +23,11 @@ for (const legacy of [false, true]) test(`C0 ${legacy ? 'compatibility' : 'root'
   assert.deepEqual(Object.keys(mcpServers), [plugin.name]);
   const server = mcpServers.patchpier;
   assert.equal(server.type, 'stdio');
-  assert.equal(server.cwd, '${PLUGIN_ROOT}');
-  const child = spawn(server.command, server.args.map(value => value.replace('${PLUGIN_ROOT}', root)), {
-    cwd: mock.home, env: { ...process.env, ...mock.env }, stdio: 'pipe',
+  assert.equal(server.cwd, '.');
+  assert.deepEqual(mcpServers, json(legacy ? 'mcp.json' : '.mcp.json').mcpServers);
+  assert.ok(!JSON.stringify(server).includes('${PLUGIN_ROOT}'));
+  const child = spawn(server.command, server.args, {
+    cwd: resolve(root, server.cwd), env: { ...process.env, ...mock.env }, stdio: 'pipe',
   });
   const exit = once(child, 'exit');
   context.after(async () => {
@@ -60,8 +62,10 @@ for (const legacy of [false, true]) test(`C0 ${legacy ? 'compatibility' : 'root'
   assert.deepEqual(open._meta['com.google.antigravity/ui'].entrypoints, [{ type: 'aux_pane' }, { type: 'global' }]);
   for (const tool of tools.filter(tool => !visible.includes(tool))) assert.deepEqual(tool._meta.ui.visibility, ['app']);
   assert.ok(!(await call(open.name)).isError);
+  assert.deepEqual((await rpc('resources/templates/list', {})).resourceTemplates, []);
   const [html] = (await rpc('resources/read', { uri })).contents;
   assert.equal(html.mimeType, 'text/html;profile=mcp-app');
+  assert.equal(html._meta['openai/ui'].preferredDisplayMode, 'fullscreen');
   assert.match(html.text, /PatchPier/);
   assert.doesNotMatch(html.text, /<script[^>]*\bsrc=|<link[^>]*href=/i);
   assert.equal((await call('patchpier_styles_list')).structuredContent.defaultReplyStyleId, 'motty');

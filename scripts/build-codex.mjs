@@ -8,7 +8,7 @@ const root = fileURLToPath(new URL('../plugins/codex/', import.meta.url));
 const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url)));
 const ui = { displayName: 'PatchPier', shortDescription: 'From issue to shipped.', logo: './assets/logo.svg' };
 const metadata = { name: pkg.name, version: pkg.version, description: pkg.description, skills: './skills/' };
-const mcp = { mcpServers: { [pkg.name]: { type: 'stdio', command: 'node', args: ['${PLUGIN_ROOT}/dist/server.mjs'], cwd: '${PLUGIN_ROOT}' } } };
+const mcp = { mcpServers: { [pkg.name]: { type: 'stdio', command: 'node', args: ['./dist/server.mjs'], cwd: '.' } } };
 await mkdir(join(root, '.codex-plugin'), { recursive: true });
 await mkdir(join(root, 'skills/patchpier'), { recursive: true });
 await copyFile(join(root, '../antigravity/skills/patchpier/SKILL.md'), join(root, 'skills/patchpier/SKILL.md'));

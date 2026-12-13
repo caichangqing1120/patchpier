@@ -44,7 +44,9 @@ if(key==='merge'){
   data['repos/a/b/pulls/'+args[2]].merged=true;
   fs.writeFileSync(dir+'mock',JSON.stringify(data));
 }
-const result = data[key] ?? {error:'HTTP 404: '+key};
+const query = args.find(arg => arg.startsWith('q='));
+const page = args.find(arg => arg.startsWith('page=')) || 'page=1';
+const result = data[query + ' ' + page] ?? data[key] ?? {error:'HTTP 404: '+key};
 if(result.error){console.error(result.error);process.exit(1)}
 console.log(typeof result === 'string' ? result : JSON.stringify(result));`, { mode: 0o755 });
   const repo = { full_name: 'a/b', permissions: { push: true }, default_branch: 'main' };
@@ -52,8 +54,11 @@ console.log(typeof result === 'string' ? result : JSON.stringify(result));`, { m
   const data = { user: 'tester', 'user/repos': [[repo]], 'repos/a/b': repo, 'repos/a/b/issues/1': item,
     'repos/a/b/issues': [item], 'repos/a/b/issues/1/comments': [[]], 'repos/a/b/pulls': [[]],
     post: { html_url: 'https://github.com/a/b/issues/1#issuecomment-1' }, close: '', merge: '', reopen: '' };
-  const set = patch => writeFileSync(join(home, 'mock'), JSON.stringify(Object.assign(data, patch)));
-  set({});
+  const set = patch => {
+    if (Object.hasOwn(patch, 'user')) writeFileSync(join(home, 'hosts.yml'), JSON.stringify(patch.user));
+    writeFileSync(join(home, 'mock'), JSON.stringify(Object.assign(data, patch)));
+  };
+  set({ user: data.user });
   const calls = () => readFileSync(join(home, 'calls'), 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
   return { home, env, calls, set, repo, item };
 }

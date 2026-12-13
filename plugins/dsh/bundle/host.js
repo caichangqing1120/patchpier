@@ -1,14 +1,27 @@
 // packages/core/index.mjs
-import { createHash, randomUUID as randomUUID3 } from "node:crypto";
+import { createHash as createHash2, randomUUID as randomUUID3 } from "node:crypto";
 import { dirname as dirname3 } from "node:path";
 
 // packages/core/github.mjs
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, realpathSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+
+// packages/core/polling.mjs
+function isRateLimitError(error) {
+  return /rate limit|频率受限|HTTP 429\b|too many requests/i.test(error?.message || error || "");
+}
+function shouldPollTask(task) {
+  if (task.historical) return false;
+  if (task.status === "running" || task.status === "pushing") return true;
+  return task.status === "pr_submitted" && Date.now() - (Date.parse(task.updatedAt) || 0) >= 12e4;
+}
+
+// packages/core/github.mjs
 var execFileAsync = promisify(execFile);
 var GH_TIMEOUT_MS = 25e3;
 var GIT_TIMEOUT_MS = 1e4;
@@ -57,16 +70,30 @@ async function runGhJson(args, opts = {}) {
   if (!trimmed) return null;
   return JSON.parse(trimmed);
 }
-var viewerCache = { scope: "", login: "", expiresAt: 0 };
+function authScope() {
+  const env = process.env;
+  const config2 = env.GH_CONFIG_DIR || join(env.XDG_CONFIG_HOME || process.platform === "win32" && env.APPDATA || join(homedir(), ".config"), "gh");
+  const stat = statSync(join(config2, "hosts.yml"), { throwIfNoEntry: false, bigint: true });
+  const tokens = [env.GH_TOKEN, env.GITHUB_TOKEN, env.GH_ENTERPRISE_TOKEN, env.GITHUB_ENTERPRISE_TOKEN];
+  return `${host}|${config2}|${stat?.mtimeNs}|${stat?.ino}|${createHash("sha256").update(tokens.join("\0")).digest("hex")}`;
+}
+var viewerCache = {};
 async function getViewerLogin(fresh = false) {
-  const scope = `${host}|${process.env.GH_CONFIG_DIR || ""}|${process.env.HOME || ""}|${process.env.MOCK_HOME || ""}`;
-  if (!fresh && !process.env.MOCK_HOME && viewerCache.scope === scope && viewerCache.login && viewerCache.expiresAt > Date.now()) {
+  const scope = authScope();
+  if (!fresh && viewerCache.scope === scope && viewerCache.expiresAt > Date.now()) {
     return viewerCache.login;
   }
-  const login = (await runCmd("gh", ["api", "user", "--jq", ".login"])).trim();
-  if (!/^[\w-]+$/.test(login)) throw new Error("GitHub \u672A\u767B\u5F55");
-  viewerCache = { scope, login, expiresAt: Date.now() + 6e4 };
-  return login;
+  try {
+    const login = (await runCmd("gh", ["api", "user", "--jq", ".login"])).trim();
+    if (!/^[\w-]+$/.test(login)) throw new Error("GitHub \u672A\u767B\u5F55");
+    if (scope !== authScope()) throw new Error("GitHub \u8D26\u53F7\u5DF2\u5207\u6362\uFF0C\u8BF7\u5237\u65B0");
+    if (viewerCache.scope !== scope || viewerCache.login !== login) clearAccountCaches();
+    viewerCache = { scope, login, expiresAt: Date.now() + 6e4 };
+    return login;
+  } catch (error) {
+    clearAccountCaches();
+    throw error;
+  }
 }
 async function checkGhAuth(fresh = true) {
   try {
@@ -120,11 +147,11 @@ async function listUserRepos({ store, viewer, force = false } = {}) {
   return list;
 }
 var repoSearchCache = /* @__PURE__ */ new Map();
-async function searchRepositories({ query, perPage = 8 } = {}) {
+async function searchRepositories({ query, perPage = 8, viewer } = {}) {
   const q = String(query || "").trim();
   if (q.length < 2) return [];
   const limit = Math.max(1, Math.min(20, Number(perPage) || 8));
-  const cacheKey = `${host}:${limit}:${q.toLowerCase()}`;
+  const cacheKey = `${host}:${viewer || await getViewerLogin()}:${limit}:${q.toLowerCase()}`;
   const cached = repoSearchCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) return cached.items;
   const raw = await runGhJson([
@@ -568,39 +595,56 @@ async function listRepoItems({ repo, kind = "issue", filter = "open", perPage = 
   return { repo: slug, kind, filter, viewer, items };
 }
 var listItemsCache = /* @__PURE__ */ new Map();
-var searchRateLimitUntil = 0;
+var searchRateLimitUntil = /* @__PURE__ */ new Map();
+function clearAccountCaches() {
+  viewerCache = {};
+  userReposCache.clear();
+  repoSearchCache.clear();
+  clearListCache();
+}
 function clearListCache() {
   listItemsCache.clear();
 }
-function isRateLimitError(error) {
-  return /API rate limit exceeded|secondary rate limit|rate limit/i.test(String(error?.message || error || ""));
-}
-async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage = 40 }) {
-  if (searchRateLimitUntil > Date.now() && !process.env.MOCK_HOME) {
+async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage, nextPages }) {
+  const isUnclaimed = filter === "unclaimed" && kind === "issue";
+  const limit = Math.max(20, Math.min(100, Math.trunc(perPage) || 40));
+  const count = 2 * Math.ceil(repos.length / 8);
+  if (nextPages != null && (!isUnclaimed || !Array.isArray(nextPages) || nextPages.length !== count || !nextPages.every((page) => Number.isInteger(page) && page >= 0 && page <= Math.ceil(1e3 / limit)))) {
+    throw new Error("\u65E0\u6548\u7684\u641C\u7D22\u9875\u7801\uFF0C\u8BF7\u5237\u65B0");
+  }
+  const account = `${host}:${viewer}:${process.env.GH_CONFIG_DIR || ""}`;
+  if (searchRateLimitUntil.get(account) > Date.now()) {
     return {
       items: [],
-      errors: [{ repo: repos.join(", "), error: "GitHub Search API \u9891\u7387\u53D7\u9650\u51B7\u5374\u4E2D\uFF0C\u5DF2\u81EA\u52A8\u964D\u7EA7\u4E3A\u6700\u8FD1\u6761\u76EE\u8FC7\u6EE4\uFF0C\u8BF7 1 \u5206\u949F\u540E\u91CD\u8BD5" }],
-      fallback: repos
+      errors: [{ repo: repos.join(", "), error: "GitHub Search API \u9891\u7387\u53D7\u9650\u51B7\u5374\u4E2D\uFF0C\u8BF7 1 \u5206\u949F\u540E\u91CD\u8BD5" }],
+      fallback: [],
+      nextPages
     };
   }
   const repoByLower = new Map(repos.map((r) => [r.toLowerCase(), r]));
   const typeToken = kind === "pr" ? "is:pr" : "is:issue";
   const chunks = [];
   for (let i = 0; i < repos.length; i += 8) chunks.push(repos.slice(i, i + 8));
-  const isUnclaimed = filter === "unclaimed" && kind === "issue";
   const me = (viewer || "").toLowerCase();
-  const limit = Math.max(20, Math.min(100, Number(perPage) || 40));
-  const results = await Promise.allSettled(chunks.map(async (chunk) => {
+  const remaining = nextPages ? [...nextPages] : Array(count).fill(0);
+  const results = await Promise.allSettled(chunks.map(async (chunk, index) => {
     const scope = chunk.map((r) => `repo:${r}`).join(" ");
     if (isUnclaimed) {
       const queries = [`${scope} is:issue is:open no:assignee`];
       if (viewer) queries.push(`${scope} is:issue is:open assignee:${viewer}`);
-      const responses2 = await Promise.all(queries.map(
-        (q2) => runGhJson(["api", "-X", "GET", "search/issues", "-f", `q=${q2}`, "-f", "sort=updated", "-f", "order=desc", "-f", `per_page=${limit}`])
-      ));
-      if (responses2.some((page) => !Array.isArray(page?.items))) throw new Error("GitHub \u641C\u7D22\u54CD\u5E94\u65E0\u6548");
+      const responses2 = await Promise.all(queries.map(async (query, offset) => {
+        const page = nextPages?.[index * 2 + offset] ?? 1;
+        if (!page) return { items: [], next: 0 };
+        const response = await runGhJson(["api", "-X", "GET", "search/issues", "-f", `q=${query}`, "-f", "sort=updated", "-f", "order=desc", "-f", `per_page=${limit}`, "-f", `page=${page}`]);
+        if (!Array.isArray(response?.items)) throw new Error("GitHub \u641C\u7D22\u54CD\u5E94\u65E0\u6548");
+        const next = page * limit < Math.min(1e3, response.total_count) ? page + 1 : 0;
+        return { ...response, next };
+      }));
+      responses2.forEach((response, offset) => {
+        remaining[index * 2 + offset] = response.next;
+      });
       const rows2 = responses2.flatMap((page) => page.items);
-      const incomplete2 = responses2.some((page) => page.incomplete_results);
+      const incomplete2 = responses2.some((page) => page.incomplete_results || page.total_count > 1e3);
       return { rows: rows2, incomplete: incomplete2 };
     }
     const q = `${scope} ${typeToken} is:open involves:${viewer}`;
@@ -618,9 +662,10 @@ async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage
   for (const [index, result] of results.entries()) {
     const chunk = chunks[index];
     if (result.status === "rejected") {
-      if (isRateLimitError(result.reason)) searchRateLimitUntil = Date.now() + 65e3;
-      fallback.push(...chunk);
-      errors.push({ repo: chunk.join(", "), error: `${label}\u641C\u7D22\u5931\u8D25\uFF0C\u7ED3\u679C\u4E0D\u5B8C\u6574\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u6700\u8FD1\u6761\u76EE\u8FC7\u6EE4\u3002${result.reason.message}` });
+      if (isRateLimitError(result.reason)) searchRateLimitUntil.set(account, Date.now() + 65e3);
+      if (!nextPages) fallback.push(...chunk);
+      const action = nextPages ? "\u8BF7\u7A0D\u540E\u91CD\u8BD5" : "\u5DF2\u964D\u7EA7\u4E3A\u6700\u8FD1\u6761\u76EE\u8FC7\u6EE4";
+      errors.push({ repo: chunk.join(", "), error: `${label}\u641C\u7D22\u5931\u8D25\uFF0C\u7ED3\u679C\u4E0D\u5B8C\u6574\uFF0C${action}\u3002${result.reason.message}` });
       continue;
     }
     if (result.value.incomplete) errors.push({ repo: chunk.join(", "), error: "GitHub \u641C\u7D22\u7ED3\u679C\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u7F29\u5C0F\u4ED3\u5E93\u8303\u56F4\u6216\u7A0D\u540E\u5237\u65B0" });
@@ -644,16 +689,16 @@ async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage
       return numStr.includes(needle) || String(item.number) === needle || item.repo.toLowerCase().includes(needle) || item.title.toLowerCase().includes(needle) || item.author.login.toLowerCase().includes(needle) || (item.assignees || []).some((a) => a.login.toLowerCase().includes(needle)) || item.labels.some((l) => l.name.toLowerCase().includes(needle));
     });
   }
-  return { items, errors, fallback };
+  return { items, errors, fallback, nextPages: remaining.some(Boolean) ? remaining : null };
 }
-async function listMultiRepoItems({ repos = [], kind = "issue", filter = "open", perPage = 40, search = "", viewer, force = false, cacheTtlMs }) {
+async function listMultiRepoItems({ repos = [], kind = "issue", filter = "open", perPage = 40, search = "", viewer, force = false, cacheTtlMs, nextPages }) {
   const uniqueRepos = [...new Set((Array.isArray(repos) ? repos : [repos]).map(normalizeRepoSlug).filter(isValidRepoSlug))];
   viewer ||= await getViewerLogin();
   if (uniqueRepos.length === 0) {
-    return { repos: [], kind, filter, viewer, items: [], errors: [] };
+    return { repos: [], kind, filter, viewer, items: [], errors: [], nextPages: null };
   }
   const ttl = cacheTtlMs ?? (process.env.MOCK_HOME ? 0 : 25e3);
-  const cacheKey = `${host}:${viewer}:${kind}:${filter}:${perPage}:${String(search || "").trim()}:${uniqueRepos.join(",")}`;
+  const cacheKey = JSON.stringify([host, viewer, kind, filter, perPage, String(search || "").trim(), uniqueRepos, nextPages]);
   if (!force && ttl > 0) {
     const hit = listItemsCache.get(cacheKey);
     if (hit && hit.expiresAt > Date.now()) {
@@ -661,7 +706,7 @@ async function listMultiRepoItems({ repos = [], kind = "issue", filter = "open",
     }
   }
   const useSearch = filter === "mine" && viewer || filter === "unclaimed" && kind === "issue";
-  const { items, errors, fallback } = useSearch ? await listItemsViaSearch({ repos: uniqueRepos, kind, filter, viewer, search, perPage }) : { items: [], errors: [], fallback: uniqueRepos };
+  const { items, errors, fallback, nextPages: remaining = null } = useSearch ? await listItemsViaSearch({ repos: uniqueRepos, kind, filter, viewer, search, perPage, nextPages }) : { items: [], errors: [], fallback: uniqueRepos };
   const perRepoLimit = uniqueRepos.length === 1 ? perPage : Math.max(15, Math.min(40, Math.ceil((Number(perPage) || 40) / Math.min(uniqueRepos.length, 3)) + 10));
   const settled = await Promise.allSettled(
     fallback.map((repo) => listRepoItems({ repo, kind, filter, perPage: perRepoLimit, search, viewer }))
@@ -679,7 +724,7 @@ async function listMultiRepoItems({ repos = [], kind = "issue", filter = "open",
     const tb = Date.parse(b.updatedAt || b.createdAt || "") || 0;
     return tb - ta;
   });
-  const out = { repos: uniqueRepos, kind, filter, viewer, items, errors };
+  const out = { repos: uniqueRepos, kind, filter, viewer, items, errors, nextPages: remaining };
   if (ttl > 0 && errors.length === 0) {
     listItemsCache.set(cacheKey, { value: out, expiresAt: Date.now() + ttl });
     if (listItemsCache.size > 40) listItemsCache.delete(listItemsCache.keys().next().value);
@@ -700,6 +745,7 @@ async function getPrSummary({ repo, number }) {
       return [];
     })
   ]);
+  if (prRaw.number !== num) throw new Error("PR \u7F16\u53F7\u4E0D\u5339\u914D");
   const item = mapPrItem(prRaw, slug);
   const decisions = /* @__PURE__ */ new Map();
   for (const review of reviews) if (["CHANGES_REQUESTED", "APPROVED", "DISMISSED"].includes(review.state)) decisions.set(review.user?.login, review.state);
@@ -980,9 +1026,10 @@ function normalizeFsPath(raw) {
 }
 function isRealAgyProjectId(id) {
   const s = String(id || "").trim();
-  return !!s && !/^patchpier\/patchpier$/i.test(s);
+  return !!s && !/^(patchpier\/patchpier|github-issues\/github_issues)$/i.test(s);
 }
 var DEFAULT_STATE_PATH = join2(homedir2(), ".config", "patchpier", "state.json");
+var previousDir = join2(homedir2(), ".config", "github-issue-pilot");
 var defaults = { roleMode: "auto", replyStyleId: "", forkRepo: "" };
 function makeTaskKey(platform, repo, kind, number, viewer = "", host2 = "github.com") {
   return [platform, host2, viewer, normalizeRepoSlug(repo), kind, Number(number)].join(":");
@@ -1032,7 +1079,7 @@ function slugOf(input) {
   return repo;
 }
 var PluginStateStore = class {
-  constructor(path = process.env.PATCHPIER_STATE_PATH || DEFAULT_STATE_PATH, { lockTimeout = 2e3 } = {}) {
+  constructor(path = process.env.PATCHPIER_STATE_PATH || process.env.GITHUB_ISSUES_STATE_PATH || DEFAULT_STATE_PATH, { lockTimeout = 2e3 } = {}) {
     this.legacyPath = path;
     const ext = extname(path);
     this.filePath = path.slice(0, path.length - ext.length) + ".v2" + ext;
@@ -1078,12 +1125,16 @@ var PluginStateStore = class {
     }
     try {
       let state;
+      const previous = this.legacyPath === DEFAULT_STATE_PATH && !existsSync2(this.legacyPath);
+      const oldV2 = join2(previousDir, "state.v2.json");
+      const legacyPath = previous ? join2(previousDir, "state.json") : this.legacyPath;
       if (existsSync2(this.filePath)) state = this.load();
-      else if (existsSync2(this.legacyPath)) {
-        const original = readFileSync2(this.legacyPath, "utf8");
+      else if (previous && existsSync2(oldV2)) state = parseState(readFileSync2(oldV2, "utf8"), false);
+      else if (existsSync2(legacyPath)) {
+        const original = readFileSync2(legacyPath, "utf8");
         state = parseState(original, true);
         try {
-          writeFileSync(this.legacyPath + ".v1.bak", original, { flag: "wx", mode: 384 });
+          writeFileSync(legacyPath + ".v1.bak", original, { flag: "wx", mode: 384 });
         } catch (error) {
           if (error.code !== "EEXIST") throw error;
         }
@@ -1550,9 +1601,11 @@ function callback(task) {
 \u9636\u6BB5\u7ED3\u675F\u65F6\u901A\u8FC7 patchpier_report_stage_done \u4E0A\u62A5\u672C\u9636\u6BB5\u7ED3\u679C\uFF0C\u53C2\u6570 ${JSON.stringify({ taskId, runId, repo, kind, number, operation })}\uFF0C\u9644 outcome=succeeded/failed/cancelled/unknown \u548C\u5B9E\u9645 prUrl \u6216 error\u3002\u4E0D\u5F97\u4EE3\u66FF\u4E0B\u4E00\u9636\u6BB5\u6388\u6743\u3002`;
 }
 async function remoteFacts(task, prUrl) {
-  const item = await getItem(task);
-  const facts = { itemState: item.state };
-  if (task.kind === "issue" && task.workflowRole !== "contributor") return { ...facts, status: item.state === "closed" ? "closed" : "unknown" };
+  const facts = {};
+  if (task.kind === "issue") {
+    facts.itemState = (await getItem(task)).state;
+    if (task.workflowRole !== "contributor") return { ...facts, status: facts.itemState === "closed" ? "closed" : "unknown", lastError: "" };
+  }
   let number = task.prNumber || (task.kind === "pr" ? task.number : 0);
   if (prUrl) {
     const id = Number(prUrl.split("/").at(-1));
@@ -1565,6 +1618,7 @@ async function remoteFacts(task, prUrl) {
     number = matches[0].number;
   }
   const pr = await getPrSummary({ repo: task.repo, number });
+  if (task.kind === "pr") facts.itemState = pr.state;
   if (pr.headRepo.toLowerCase() !== (task.headRepo || "").toLowerCase() || pr.headRef !== task.head || pr.baseRef !== task.base || task.workflowRole !== "maintainer" && pr.author.login.toLowerCase() !== task.viewer.toLowerCase()) throw new Error("PR \u6765\u6E90\u6216\u5206\u652F\u4E0D\u5339\u914D");
   const closed = pr.merged || pr.state === "closed";
   const submitted = task.workflowRole === "contributor" || task.workflowRole === "author" && pr.headSha !== task.originalHeadSha;
@@ -1912,27 +1966,27 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
     }).task;
     return deliver(claimed, { ...ref, message: message + callback(claimed), projectId });
   }
-  async function syncTaskStates(repos, kind, viewer, listedItems = [], { force = false } = {}) {
+  async function syncTaskStates(repos, kind, viewer, listedItems, errors, { force = false, remoteOnly = false, target } = {}) {
     const tasks = store.getTasksForRepos(platform, repos, kind, viewer, host);
     const active = Object.values(tasks).filter((task) => !task.historical && ["running", "pushing"].includes(task.status));
-    const live = active.length && hostHooks.resolveSessionStates ? await hostHooks.resolveSessionStates(active) : {};
+    const live = !target && active.length && hostHooks.resolveSessionStates ? await hostHooks.resolveSessionStates(active) : {};
     const listedByKey = new Map((listedItems || []).map((it) => [`${it.repo}#${it.number}`, it]));
     const paths = /* @__PURE__ */ new Map();
     for (const [id, task] of Object.entries(tasks)) {
       if (task.historical || ["cancelled", "closed"].includes(task.status)) continue;
+      if (target && (task.taskId !== target.taskId || task.runId !== target.runId)) continue;
+      if (!force && (remoteOnly || task.status === "pr_submitted") && !shouldPollTask(task)) continue;
       const session = live?.[task.sessionId];
       const stopped = session?.state === "stopped" || !session?.state && session?.exists && session.running === false;
       let patch = {};
       try {
         if (task.operation === "push" && ["unknown", "pr_submitted", "pushing", "failed"].includes(task.status)) {
-          if (!force && task.status === "pr_submitted" && !process.env.MOCK_HOME && Date.now() - (Date.parse(task.updatedAt || "") || 0) < 12e4) {
-            continue;
-          }
           const facts = await remoteFacts(task);
           if (facts.status !== "unknown" || stopped || task.status === "unknown" || session?.state === "missing") patch = facts;
+          else if (isRateLimitError(facts.lastError)) patch.lastError = facts.lastError;
         } else if (["running", "review"].includes(task.status)) {
           const item = listedByKey.get(id) || await getItem(task);
-          if (item.state !== "open") patch.status = "closed";
+          if (item.state !== "open") patch = { status: "closed", itemState: item.state, lastError: "" };
           else if (task.status === "running" && stopped) {
             tasks[id] = (await reportStageResult({ ...task, outcome: "succeeded", stage: "review" })).task;
             continue;
@@ -1950,6 +2004,10 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
       if (Object.keys(patch).length) tasks[id] = change(task, viewer, (entry) => {
         if (entry.status === task.status) Object.assign(entry, patch);
       }).task;
+      if (isRateLimitError(patch.lastError)) {
+        errors.push({ repo: id, error: patch.lastError });
+        break;
+      }
     }
     return tasks;
   }
@@ -1960,7 +2018,7 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
     if (findUnfilledPlaceholders(trimmed).length) throw new Error("\u56DE\u590D\u4ECD\u5305\u542B\u672A\u586B\u5199\u7684\u6A21\u677F\u5360\u4F4D\u7B26");
     const { item, allowedActions, viewer, repo, kind, number } = await inspect(input, false);
     const id = key({ ...item, viewer });
-    const hash = createHash("sha256").update(JSON.stringify([trimmed, close, mergePr, mergeMethod])).digest("hex");
+    const hash = createHash2("sha256").update(JSON.stringify([trimmed, close, mergePr, mergeMethod])).digest("hex");
     let evidence;
     store.update((state) => {
       const records = state.directReplies ??= {};
@@ -2036,8 +2094,8 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
       return { ok: true, accountRepos: await listUserRepos({ store, viewer: await identity({}, { fresh: true }), force }) };
     },
     async searchRepos({ query = "", perPage = 8 } = {}) {
-      await identity({}, { fresh: false });
-      const items = await searchRepositories({ query, perPage });
+      const viewer = await identity({}, { fresh: false });
+      const items = await searchRepositories({ query, perPage, viewer });
       const state = items.length ? store.rememberRemoteRepos(items) : store.load();
       return { ok: true, query: String(query || "").trim(), items, recentRemoteRepos: state.recentRemoteRepos || [] };
     },
@@ -2058,17 +2116,29 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
       const forkRepo = matches.find((m) => m.forkRepo)?.forkRepo || accountFork || "";
       return { ok: true, repo: slug, matches, forkRepo };
     },
-    async listItems(input = {}) {
+    async checkRemote({ repos, kind, viewer: expected, target }) {
       const viewer = await identity({}, { fresh: false });
+      if (expected && expected !== viewer) return { ok: false, viewer, tasks: {}, errors: [] };
+      if (target) {
+        const task = current(store.load(), target, viewer);
+        if (task.operation !== "push" || !["pr_submitted", "unknown"].includes(task.status) || task.kind !== kind || !repos.includes(task.repo)) throw new Error("\u8BE5\u4EFB\u52A1\u4E0D\u53EF\u6838\u67E5\uFF0C\u8BF7\u5237\u65B0");
+      }
+      const errors = [];
+      const tasks = await syncTaskStates(repos, kind, viewer, [], errors, { remoteOnly: true, force: !!target, target });
+      return { ok: true, tasks, viewer, errors };
+    },
+    async listItems(input = {}) {
+      const force = input.force === true;
+      const viewer = await identity({}, { fresh: force });
       const state = store.load();
       const repos = input.repos ?? (input.repo ? [input.repo] : state.selectedRepos);
       const kind = input.kind || "issue";
-      const force = input.force === true;
       const data = await listMultiRepoItems({ ...input, viewer, repos, kind, force });
-      const tasks = await syncTaskStates(data.repos, kind, viewer, data.items, { force });
-      const meta = {};
-      const errors = [...data.errors || []];
-      const settled = await Promise.allSettled(data.repos.map(async (repo) => [repo, await repoMetadata(repo, viewer, store)]));
+      const errors = [...data.errors];
+      const limited = () => errors.some((entry) => isRateLimitError(entry.error));
+      const tasks = input.nextPages || limited() ? store.getTasksForRepos(platform, data.repos, kind, viewer, host) : await syncTaskStates(data.repos, kind, viewer, data.items, errors, { force });
+      const meta = limited() ? state.repoMetaCache[host]?.[viewer] || {} : {};
+      const settled = limited() ? [] : await Promise.allSettled(data.repos.map(async (repo) => [repo, await repoMetadata(repo, viewer, store)]));
       for (let i = 0; i < settled.length; i++) {
         if (settled[i].status === "fulfilled") {
           const [repo, info] = settled[i].value;
@@ -2189,7 +2259,8 @@ var routes = {
   "/tasks/cancel": "cancelTask",
   "/tasks/dispatch-ack": "confirmDispatch",
   "/tasks/report-stage": "reportStageResult",
-  "/tasks/confirm-first": "confirmFirstStage"
+  "/tasks/confirm-first": "confirmFirstStage",
+  "/tasks/check-remote": "checkRemote"
 };
 
 // plugins/dsh/src/host.mjs

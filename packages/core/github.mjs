@@ -1,9 +1,11 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, realpathSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { isRateLimitError } from './polling.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -61,16 +63,31 @@ export async function runGhJson(args, opts = {}) {
   return JSON.parse(trimmed);
 }
 
-let viewerCache = { scope: '', login: '', expiresAt: 0 };
+function authScope() {
+  const env = process.env;
+  const config = env.GH_CONFIG_DIR || join(env.XDG_CONFIG_HOME || (process.platform === 'win32' && env.APPDATA) || join(homedir(), '.config'), 'gh');
+  const stat = statSync(join(config, 'hosts.yml'), { throwIfNoEntry: false, bigint: true });
+  const tokens = [env.GH_TOKEN, env.GITHUB_TOKEN, env.GH_ENTERPRISE_TOKEN, env.GITHUB_ENTERPRISE_TOKEN];
+  return `${host}|${config}|${stat?.mtimeNs}|${stat?.ino}|${createHash('sha256').update(tokens.join('\0')).digest('hex')}`;
+}
+
+let viewerCache = {};
 export async function getViewerLogin(fresh = false) {
-  const scope = `${host}|${process.env.GH_CONFIG_DIR || ''}|${process.env.HOME || ''}|${process.env.MOCK_HOME || ''}`;
-  if (!fresh && !process.env.MOCK_HOME && viewerCache.scope === scope && viewerCache.login && viewerCache.expiresAt > Date.now()) {
+  const scope = authScope();
+  if (!fresh && viewerCache.scope === scope && viewerCache.expiresAt > Date.now()) {
     return viewerCache.login;
   }
-  const login = (await runCmd('gh', ['api', 'user', '--jq', '.login'])).trim();
-  if (!/^[\w-]+$/.test(login)) throw new Error('GitHub 未登录');
-  viewerCache = { scope, login, expiresAt: Date.now() + 60_000 };
-  return login;
+  try {
+    const login = (await runCmd('gh', ['api', 'user', '--jq', '.login'])).trim();
+    if (!/^[\w-]+$/.test(login)) throw new Error('GitHub 未登录');
+    if (scope !== authScope()) throw new Error('GitHub 账号已切换，请刷新');
+    if (viewerCache.scope !== scope || viewerCache.login !== login) clearAccountCaches();
+    viewerCache = { scope, login, expiresAt: Date.now() + 60_000 };
+    return login;
+  } catch (error) {
+    clearAccountCaches();
+    throw error;
+  }
 }
 
 export async function checkGhAuth(fresh = true) {
@@ -120,11 +137,11 @@ export async function listUserRepos({ store, viewer, force = false } = {}) {
 }
 
 const repoSearchCache = new Map();
-export async function searchRepositories({ query, perPage = 8 } = {}) {
+export async function searchRepositories({ query, perPage = 8, viewer } = {}) {
   const q = String(query || '').trim();
   if (q.length < 2) return [];
   const limit = Math.max(1, Math.min(20, Number(perPage) || 8));
-  const cacheKey = `${host}:${limit}:${q.toLowerCase()}`;
+  const cacheKey = `${host}:${viewer || await getViewerLogin()}:${limit}:${q.toLowerCase()}`;
   const cached = repoSearchCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) return cached.items;
   const raw = await runGhJson([
@@ -584,22 +601,33 @@ export async function listRepoItems({ repo, kind = 'issue', filter = 'open', per
 }
 
 const listItemsCache = new Map();
-let searchRateLimitUntil = 0;
+const searchRateLimitUntil = new Map();
+
+function clearAccountCaches() {
+  viewerCache = {};
+  userReposCache.clear();
+  repoSearchCache.clear();
+  clearListCache();
+}
 
 export function clearListCache() {
   listItemsCache.clear();
 }
 
-function isRateLimitError(error) {
-  return /API rate limit exceeded|secondary rate limit|rate limit/i.test(String(error?.message || error || ''));
-}
-
-async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage = 40 }) {
-  if (searchRateLimitUntil > Date.now() && !process.env.MOCK_HOME) {
+async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage, nextPages }) {
+  const isUnclaimed = filter === 'unclaimed' && kind === 'issue';
+  const limit = Math.max(20, Math.min(100, Math.trunc(perPage) || 40));
+  const count = 2 * Math.ceil(repos.length / 8);
+  if (nextPages != null && (!isUnclaimed || !Array.isArray(nextPages) || nextPages.length !== count ||
+      !nextPages.every(page => Number.isInteger(page) && page >= 0 && page <= Math.ceil(1000 / limit)))) {
+    throw new Error('无效的搜索页码，请刷新');
+  }
+  const account = `${host}:${viewer}:${process.env.GH_CONFIG_DIR || ''}`;
+  if (searchRateLimitUntil.get(account) > Date.now()) {
     return {
       items: [],
-      errors: [{ repo: repos.join(', '), error: 'GitHub Search API 频率受限冷却中，已自动降级为最近条目过滤，请 1 分钟后重试' }],
-      fallback: repos,
+      errors: [{ repo: repos.join(', '), error: 'GitHub Search API 频率受限冷却中，请 1 分钟后重试' }],
+      fallback: [], nextPages,
     };
   }
   const repoByLower = new Map(repos.map((r) => [r.toLowerCase(), r]));
@@ -607,21 +635,24 @@ async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage
   const chunks = [];
   for (let i = 0; i < repos.length; i += 8) chunks.push(repos.slice(i, i + 8));
 
-  const isUnclaimed = filter === 'unclaimed' && kind === 'issue';
   const me = (viewer || '').toLowerCase();
-  const limit = Math.max(20, Math.min(100, Number(perPage) || 40));
-
-  const results = await Promise.allSettled(chunks.map(async (chunk) => {
+  const remaining = nextPages ? [...nextPages] : Array(count).fill(0);
+  const results = await Promise.allSettled(chunks.map(async (chunk, index) => {
     const scope = chunk.map((r) => `repo:${r}`).join(' ');
     if (isUnclaimed) {
       const queries = [`${scope} is:issue is:open no:assignee`];
       if (viewer) queries.push(`${scope} is:issue is:open assignee:${viewer}`);
-      const responses = await Promise.all(queries.map((q) =>
-        runGhJson(['api', '-X', 'GET', 'search/issues', '-f', `q=${q}`, '-f', 'sort=updated', '-f', 'order=desc', '-f', `per_page=${limit}`])
-      ));
-      if (responses.some(page => !Array.isArray(page?.items))) throw new Error('GitHub 搜索响应无效');
+      const responses = await Promise.all(queries.map(async (query, offset) => {
+        const page = nextPages?.[index * 2 + offset] ?? 1;
+        if (!page) return { items: [], next: 0 };
+        const response = await runGhJson(['api', '-X', 'GET', 'search/issues', '-f', `q=${query}`, '-f', 'sort=updated', '-f', 'order=desc', '-f', `per_page=${limit}`, '-f', `page=${page}`]);
+        if (!Array.isArray(response?.items)) throw new Error('GitHub 搜索响应无效');
+        const next = page * limit < Math.min(1000, response.total_count) ? page + 1 : 0;
+        return { ...response, next };
+      }));
+      responses.forEach((response, offset) => { remaining[index * 2 + offset] = response.next; });
       const rows = responses.flatMap(page => page.items);
-      const incomplete = responses.some(page => page.incomplete_results);
+      const incomplete = responses.some(page => page.incomplete_results || page.total_count > 1000);
       return { rows, incomplete };
     }
     const q = `${scope} ${typeToken} is:open involves:${viewer}`;
@@ -640,9 +671,10 @@ async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage
   for (const [index, result] of results.entries()) {
     const chunk = chunks[index];
     if (result.status === 'rejected') {
-      if (isRateLimitError(result.reason)) searchRateLimitUntil = Date.now() + 65_000;
-      fallback.push(...chunk);
-      errors.push({ repo: chunk.join(', '), error: `${label}搜索失败，结果不完整，已降级为最近条目过滤。${result.reason.message}` });
+      if (isRateLimitError(result.reason)) searchRateLimitUntil.set(account, Date.now() + 65_000);
+      if (!nextPages) fallback.push(...chunk);
+      const action = nextPages ? '请稍后重试' : '已降级为最近条目过滤';
+      errors.push({ repo: chunk.join(', '), error: `${label}搜索失败，结果不完整，${action}。${result.reason.message}` });
       continue;
     }
     if (result.value.incomplete) errors.push({ repo: chunk.join(', '), error: 'GitHub 搜索结果不完整，请缩小仓库范围或稍后刷新' });
@@ -676,18 +708,18 @@ async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage
     });
   }
 
-  return { items, errors, fallback };
+  return { items, errors, fallback, nextPages: remaining.some(Boolean) ? remaining : null };
 }
 
-export async function listMultiRepoItems({ repos = [], kind = 'issue', filter = 'open', perPage = 40, search = '', viewer, force = false, cacheTtlMs }) {
+export async function listMultiRepoItems({ repos = [], kind = 'issue', filter = 'open', perPage = 40, search = '', viewer, force = false, cacheTtlMs, nextPages }) {
   const uniqueRepos = [...new Set((Array.isArray(repos) ? repos : [repos]).map(normalizeRepoSlug).filter(isValidRepoSlug))];
   viewer ||= await getViewerLogin();
   if (uniqueRepos.length === 0) {
-    return { repos: [], kind, filter, viewer, items: [], errors: [] };
+    return { repos: [], kind, filter, viewer, items: [], errors: [], nextPages: null };
   }
 
   const ttl = cacheTtlMs ?? (process.env.MOCK_HOME ? 0 : 25_000);
-  const cacheKey = `${host}:${viewer}:${kind}:${filter}:${perPage}:${String(search || '').trim()}:${uniqueRepos.join(',')}`;
+  const cacheKey = JSON.stringify([host, viewer, kind, filter, perPage, String(search || '').trim(), uniqueRepos, nextPages]);
   if (!force && ttl > 0) {
     const hit = listItemsCache.get(cacheKey);
     if (hit && hit.expiresAt > Date.now()) {
@@ -696,8 +728,8 @@ export async function listMultiRepoItems({ repos = [], kind = 'issue', filter = 
   }
 
   const useSearch = (filter === 'mine' && viewer) || (filter === 'unclaimed' && kind === 'issue');
-  const { items, errors, fallback } = useSearch
-    ? await listItemsViaSearch({ repos: uniqueRepos, kind, filter, viewer, search, perPage })
+  const { items, errors, fallback, nextPages: remaining = null } = useSearch
+    ? await listItemsViaSearch({ repos: uniqueRepos, kind, filter, viewer, search, perPage, nextPages })
     : { items: [], errors: [], fallback: uniqueRepos };
 
   const perRepoLimit = uniqueRepos.length === 1 ? perPage : Math.max(15, Math.min(40, Math.ceil((Number(perPage) || 40) / Math.min(uniqueRepos.length, 3)) + 10));
@@ -720,7 +752,7 @@ export async function listMultiRepoItems({ repos = [], kind = 'issue', filter = 
     return tb - ta;
   });
 
-  const out = { repos: uniqueRepos, kind, filter, viewer, items, errors };
+  const out = { repos: uniqueRepos, kind, filter, viewer, items, errors, nextPages: remaining };
   if (ttl > 0 && errors.length === 0) {
     listItemsCache.set(cacheKey, { value: out, expiresAt: Date.now() + ttl });
     if (listItemsCache.size > 40) listItemsCache.delete(listItemsCache.keys().next().value);
@@ -742,6 +774,7 @@ export async function getPrSummary({ repo, number }) {
       return [];
     }),
   ]);
+  if (prRaw.number !== num) throw new Error('PR 编号不匹配');
   const item = mapPrItem(prRaw, slug);
   const decisions = new Map();
   for (const review of reviews) if (['CHANGES_REQUESTED', 'APPROVED', 'DISMISSED'].includes(review.state)) decisions.set(review.user?.login, review.state);

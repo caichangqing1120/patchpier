@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { CallToolRequestSchema, ListToolsRequestSchema, ListResourcesRequestSchema, ReadResourceRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { CallToolRequestSchema, ListToolsRequestSchema, ListResourcesRequestSchema, ListResourceTemplatesRequestSchema, ReadResourceRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createPatchPierApi, routes } from '../../../packages/core/index.mjs';
 
 const api = createPatchPierApi({ platform: 'codex' });
@@ -36,9 +36,11 @@ for (const [path, method] of Object.entries(routes)) {
   handlers.set(name, api[method]);
 }
 server.setRequestHandler(ListResourcesRequestSchema, () => ({ resources: [resource] }));
+server.setRequestHandler(ListResourceTemplatesRequestSchema, () => ({ resourceTemplates: [] }));
 server.setRequestHandler(ReadResourceRequestSchema, ({ params }) => {
   if (params.uri !== uri) throw new Error('Unknown resource');
-  return { contents: [{ uri, mimeType, text: readFileSync(new URL('./panel.html', import.meta.url), 'utf8') }] };
+  return { contents: [{ uri, mimeType, text: readFileSync(new URL('./panel.html', import.meta.url), 'utf8'),
+    _meta: { 'openai/ui': { availableDisplayModes: ['inline', 'fullscreen'], preferredDisplayMode: 'fullscreen' } } }] };
 });
 server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
 server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {

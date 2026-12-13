@@ -1,4 +1,14 @@
 (() => {
+  // packages/core/polling.mjs
+  function isRateLimitError(error) {
+    return /rate limit|频率受限|HTTP 429\b|too many requests/i.test(error?.message || error || "");
+  }
+  function shouldPollTask(task) {
+    if (task.historical) return false;
+    if (task.status === "running" || task.status === "pushing") return true;
+    return task.status === "pr_submitted" && Date.now() - (Date.parse(task.updatedAt) || 0) >= 12e4;
+  }
+
   // packages/ui/panel.mjs
   function fuzzyScoreRepo(repo, rawQuery) {
     const query = String(rawQuery || "").trim().toLowerCase();
@@ -1196,7 +1206,7 @@ ${task.statusShort || "\u5DE5\u4F5C\u533A\u5E72\u51C0"}`));
         }
         btnRow.append(button(role === "reviewer" ? "\u5BA1\u9605" : "\u6838\u67E5", () => dispatch("/verify", ref), "secondary"));
       }
-      if (uncertain) btnRow.append(button("\u6838\u67E5\u8FDC\u7AEF", refresh, "secondary"));
+      if (uncertain) btnRow.append(button("\u6838\u67E5\u8FDC\u7AEF", () => refresh({ remoteOnly: true, target: ref }), "secondary"));
       if (task?.sessionId && host.open && !task.historical) btnRow.append(button("\u6253\u5F00\u4F1A\u8BDD", () => host.open(task.sessionId), "secondary"));
       const update = async (path) => {
         await api(path, ref);
@@ -1225,32 +1235,54 @@ ${task.statusShort || "\u5DE5\u4F5C\u533A\u5E72\u51C0"}`));
       if (!visible.length) {
         list.append(el("div", "pp-empty", data.selectedRepos?.length ? "\u5F53\u524D\u7B5B\u9009\u4E0B\u6CA1\u6709\u5339\u914D\u7684\u6761\u76EE" : "\u70B9\u51FB\u4E0A\u65B9\u300C\u9009\u62E9\u4ED3\u5E93\u300D\u52FE\u9009\u6216\u6DFB\u52A0 GitHub \u4ED3\u5E93"));
       }
+      if (filter === "unclaimed" && data.nextPages) {
+        list.append(button("\u52A0\u8F7D\u66F4\u591A\u53EF\u8BA4\u9886 Issue", () => refresh({ nextPages: data.nextPages })));
+      }
     }
     let refreshInFlight = false;
     let pollBackoffUntil = 0;
-    async function refresh({ force = false } = {}) {
+    async function refresh({ force = false, remoteOnly = false, target, nextPages } = {}) {
       const ticket = ++generation;
       refreshInFlight = true;
       try {
-        const result = await api("/items", { repos: data.selectedRepos, kind, filter, search: "", force });
+        const result = remoteOnly ? await api("/tasks/check-remote", { repos: data.selectedRepos, kind, viewer: data.viewer, target }) : await api("/items", { repos: data.selectedRepos, kind, filter, search: "", force, nextPages });
         if (ticket !== generation || disposed) return;
         if (data.viewer !== result.viewer) {
           modalGeneration++;
+          pollBackoffUntil = 0;
+          Object.assign(data, { items: [], tasks: {}, meta: {}, accountRepos: [], nextPages: null });
+          list.replaceChildren();
           root.querySelectorAll("dialog").forEach((d) => d.close());
           return bootstrap();
         }
         const prevRepos = (data.repos || []).join(",");
+        if (remoteOnly && !result.errors.length) {
+          const changed = Object.entries(result.tasks).some(([id, task]) => ["review", "failed"].includes(task.status) && data.tasks[id]?.status !== task.status);
+          if (changed) return refresh();
+          for (const item of data.items) {
+            const task = result.tasks[`${item.repo}#${item.number}`];
+            if (task?.status === "closed" && ["closed", "merged"].includes(task.itemState)) {
+              item.state = task.itemState;
+              item.merged = item.state === "merged";
+              item.allowedActions.solve = false;
+            }
+          }
+        }
+        if (nextPages) {
+          const merged = new Map([...data.items, ...result.items].map((item) => [`${item.repo}#${item.number}`, item]));
+          result.items = [...merged.values()].sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
+        }
         Object.assign(data, result);
         if ((data.repos || []).join(",") !== prevRepos) renderPicker();
         host.observe?.(Object.values(data.tasks || {}), () => refresh({ force: true }), fail);
         renderItems(data.items);
         if (data.errors?.length) {
           const msg = data.errors.map((e) => `${e.repo}: ${e.error}`).join("\uFF1B");
-          if (/rate limit|频率受限|HTTP 403/i.test(msg)) pollBackoffUntil = Date.now() + 12e4;
+          if (data.errors.some((entry) => isRateLimitError(entry.error))) pollBackoffUntil = Date.now() + 12e4;
           notify(msg, "error");
         }
       } catch (error) {
-        if (/rate limit|频率受限|HTTP 403/i.test(String(error?.message || ""))) {
+        if (ticket === generation && isRateLimitError(error)) {
           pollBackoffUntil = Date.now() + 12e4;
         }
         throw error;
@@ -1343,8 +1375,8 @@ ${task.statusShort || "\u5DE5\u4F5C\u533A\u5E72\u51C0"}`));
     bootstrap().catch(fail);
     const timer = setInterval(() => {
       if (disposed || refreshInFlight || document.hidden || Date.now() < pollBackoffUntil) return;
-      if (Object.values(data.tasks || {}).some((t) => ["running", "pushing"].includes(t.status))) {
-        refresh().catch(fail);
+      if (Object.values(data.tasks || {}).some(shouldPollTask)) {
+        refresh({ remoteOnly: true }).catch(fail);
       }
     }, 3e4);
     return () => {

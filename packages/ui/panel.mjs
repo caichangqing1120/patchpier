@@ -1,3 +1,5 @@
+import { isRateLimitError, shouldPollTask } from '../core/polling.mjs';
+
 export function fuzzyScoreRepo(repo, rawQuery) {
   const query = String(rawQuery || '').trim().toLowerCase();
   if (!query) return 1;
@@ -1207,7 +1209,7 @@ export function mountPanel(root, host) {
       }
       btnRow.append(button(role === 'reviewer' ? '审阅' : '核查', () => dispatch('/verify', ref), 'secondary'));
     }
-    if (uncertain) btnRow.append(button('核查远端', refresh, 'secondary'));
+    if (uncertain) btnRow.append(button('核查远端', () => refresh({ remoteOnly: true, target: ref }), 'secondary'));
     if (task?.sessionId && host.open && !task.historical) btnRow.append(button('打开会话', () => host.open(task.sessionId), 'secondary'));
     const update = async (path) => { await api(path, ref); await refresh(); };
     if (task?.sessionId && task.operation !== 'push' && ['running', 'unknown'].includes(task.status) && !task.historical) {
@@ -1237,34 +1239,59 @@ export function mountPanel(root, host) {
     if (!visible.length) {
       list.append(el('div', 'pp-empty', data.selectedRepos?.length ? '当前筛选下没有匹配的条目' : '点击上方「选择仓库」勾选或添加 GitHub 仓库'));
     }
+    if (filter === 'unclaimed' && data.nextPages) {
+      list.append(button('加载更多可认领 Issue', () => refresh({ nextPages: data.nextPages })));
+    }
   }
 
   let refreshInFlight = false;
   let pollBackoffUntil = 0;
 
-  async function refresh({ force = false } = {}) {
+  async function refresh({ force = false, remoteOnly = false, target, nextPages } = {}) {
     const ticket = ++generation;
     refreshInFlight = true;
     try {
-      const result = await api('/items', { repos: data.selectedRepos, kind, filter, search: '', force });
+      const result = remoteOnly
+        ? await api('/tasks/check-remote', { repos: data.selectedRepos, kind, viewer: data.viewer, target })
+        : await api('/items', { repos: data.selectedRepos, kind, filter, search: '', force, nextPages });
       if (ticket !== generation || disposed) return;
       if (data.viewer !== result.viewer) {
         modalGeneration++;
+        pollBackoffUntil = 0;
+        Object.assign(data, { items: [], tasks: {}, meta: {}, accountRepos: [], nextPages: null });
+        list.replaceChildren();
         root.querySelectorAll('dialog').forEach(d => d.close());
         return bootstrap();
       }
       const prevRepos = (data.repos || []).join(',');
+      if (remoteOnly && !result.errors.length) {
+        const changed = Object.entries(result.tasks).some(([id, task]) =>
+          ['review', 'failed'].includes(task.status) && data.tasks[id]?.status !== task.status);
+        if (changed) return refresh();
+        for (const item of data.items) {
+          const task = result.tasks[`${item.repo}#${item.number}`];
+          if (task?.status === 'closed' && ['closed', 'merged'].includes(task.itemState)) {
+            item.state = task.itemState;
+            item.merged = item.state === 'merged';
+            item.allowedActions.solve = false;
+          }
+        }
+      }
+      if (nextPages) {
+        const merged = new Map([...data.items, ...result.items].map(item => [`${item.repo}#${item.number}`, item]));
+        result.items = [...merged.values()].sort((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt));
+      }
       Object.assign(data, result);
       if ((data.repos || []).join(',') !== prevRepos) renderPicker();
       host.observe?.(Object.values(data.tasks || {}), () => refresh({ force: true }), fail);
       renderItems(data.items);
       if (data.errors?.length) {
         const msg = data.errors.map(e => `${e.repo}: ${e.error}`).join('；');
-        if (/rate limit|频率受限|HTTP 403/i.test(msg)) pollBackoffUntil = Date.now() + 120_000;
+        if (data.errors.some(entry => isRateLimitError(entry.error))) pollBackoffUntil = Date.now() + 120_000;
         notify(msg, 'error');
       }
     } catch (error) {
-      if (/rate limit|频率受限|HTTP 403/i.test(String(error?.message || ''))) {
+      if (ticket === generation && isRateLimitError(error)) {
         pollBackoffUntil = Date.now() + 120_000;
       }
       throw error;
@@ -1359,8 +1386,8 @@ export function mountPanel(root, host) {
 
   const timer = setInterval(() => {
     if (disposed || refreshInFlight || document.hidden || Date.now() < pollBackoffUntil) return;
-    if (Object.values(data.tasks || {}).some(t => ['running', 'pushing'].includes(t.status))) {
-      refresh().catch(fail);
+    if (Object.values(data.tasks || {}).some(shouldPollTask)) {
+      refresh({ remoteOnly: true }).catch(fail);
     }
   }, 30000);
 

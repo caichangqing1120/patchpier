@@ -50,6 +50,42 @@ test('P0-1 migrates once, preserves unknown fields, backup and historical tasks'
   assert.deepEqual(state.repoConfigs['a/b'], { roleMode: 'auto', replyStyleId: '', forkRepo: '' });
 });
 
+test('P0-1 imports the previous default state once, keeps overrides separate and preserves corrupt files', async context => {
+  const home = temp(context);
+  const old = join(home, '.config', 'github-issue-pilot');
+  mkdirSync(old, { recursive: true });
+  const previous = join(old, 'state.v2.json');
+  const current = join(home, '.config', 'patchpier', 'state.v2.json');
+  const load = async overrides => {
+    const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e',
+      `import {PluginStateStore} from './packages/core/state.mjs';console.log(JSON.stringify(new PluginStateStore().load()))`],
+    { env: { HOME: home, PATH: process.env.PATH, ...overrides } });
+    return JSON.parse(stdout);
+  };
+  writeFileSync(previous, '{');
+  await assert.rejects(load(), /JSON 损坏/);
+  assert.equal(existsSync(current), false);
+  const original = JSON.stringify({ version: 2, repos: ['owner/demo'], selectedRepo: 'owner/demo',
+    localPaths: { 'owner/demo': '/demo' }, customReplyStyles: [{ id: 'mine' }],
+    tasks: { active: { taskId: 'task', runId: 'run', viewer: 'tester', status: 'pushing' } } });
+  writeFileSync(previous, original);
+  assert.deepEqual((await load({ PATCHPIER_STATE_PATH: join(home, 'separate.json') })).repos, []);
+  const imported = await load();
+  assert.equal(imported.localPaths['owner/demo'], '/demo');
+  assert.equal(imported.customReplyStyles[0].id, 'mine');
+  assert.equal(imported.tasks.active.status, 'pushing');
+  assert.ok(!imported.tasks.active.historical);
+  assert.equal(readFileSync(previous, 'utf8'), original);
+  writeFileSync(previous, '{}');
+  assert.deepEqual(await load(), imported);
+  const v1 = join(old, 'state.json');
+  writeFileSync(v1, JSON.stringify({ version: 1, repos: ['owner/v1'] }));
+  rmSync(previous);
+  rmSync(current);
+  assert.deepEqual((await load()).repos, ['owner/v1']);
+  assert.ok(existsSync(v1 + '.v1.bak'));
+});
+
 test('P0-1 rejects damaged, newer and locked state without overwriting', (context) => {
   const path = join(temp(context), 'state.json');
   const store = new PluginStateStore(path, { lockTimeout: 25 });
@@ -408,10 +444,85 @@ test('P1-1/P1-2/P1-5 binds exact PR, tracks requested changes and merge independ
   set({ 'repos/a/b/issues/1': { number: 1, state: 'closed' } });
   assert.equal((await api.listItems({})).tasks['a/b#1'].status, 'pr_submitted');
   set({ 'repos/a/b/pulls/2': { ...pull, merged: true } });
-  const refreshed = await api.listItems({ search: 'absent' });
+  const refreshed = await api.listItems({ search: 'absent', force: true });
   assert.equal(refreshed.tasks['a/b#1'].status, 'closed');
   assert.equal(refreshed.tasks['a/b#1'].prState, 'merged');
   assert.ok(calls().every(args => args[0] === 'api' && !args.includes('POST')));
+});
+
+test('submitted PRs poll only when due and a manual check queries just the chosen task', async context => {
+  const { api, set, calls } = setup(context);
+  const task = { viewer: 'tester', host: 'github.com', runId: 'run', operation: 'push', status: 'pr_submitted',
+    workflowRole: 'contributor', headRepo: 'tester/b', head: 'topic', base: 'main', prNumber: 2 };
+  api.store.upsertTask('agy', 'a/b', 'issue', 1, { ...task, taskId: 'first' });
+  api.store.upsertTask('agy', 'a/b', 'issue', 3, { ...task, taskId: 'other', prNumber: 4 });
+  set({ 'repos/a/b/pulls/2': pull, 'repos/a/b/pulls/2/reviews': [[]] });
+  const now = Date.now();
+  const clock = context.mock.method(Date, 'now', () => now);
+  const { shouldPollTask } = await import('../packages/core/polling.mjs');
+  const first = (await api.listItems()).tasks['a/b#1'];
+  assert.equal(calls().filter(args => args[1]?.includes('pulls/')).length, 0);
+  assert.equal(shouldPollTask(first), false);
+  const start = calls().length;
+  const options = { repos: ['a/b'], kind: 'issue', viewer: 'tester' };
+  await api.checkRemote({ ...options, target: ids(first) });
+  const requests = calls().slice(start).map(args => args[1]).sort();
+  assert.deepEqual(requests, ['repos/a/b/issues/1', 'repos/a/b/pulls/2', 'repos/a/b/pulls/2/reviews?per_page=100']);
+  clock.mock.mockImplementation(() => now + 121_000);
+  assert.equal(shouldPollTask(first), true);
+  set({ 'repos/a/b/pulls/2': { ...pull, merged: true }, 'repos/a/b/issues/3': { number: 3, state: 'open' },
+    'repos/a/b/pulls/4': { ...pull, number: 4 }, 'repos/a/b/pulls/4/reviews': [[]] });
+  const synced = await api.checkRemote(options);
+  assert.equal(synced.tasks['a/b#1'].status, 'closed');
+  assert.equal(synced.tasks['a/b#3'].status, 'pr_submitted');
+  assert.equal(calls().filter(args => args[1]?.startsWith('repos/a/b/issues?')).length, 1);
+});
+
+test('automatic checks with a running task skip unrelated repos, review tasks and search', async context => {
+  const { api, calls } = setup(context);
+  const task = { viewer: 'tester', host: 'github.com', runId: 'run', operation: 'solve', status: 'running' };
+  api.store.upsertTask('agy', 'a/b', 'issue', 1, { ...task, taskId: 'first' });
+  api.store.upsertTask('agy', 'c/d', 'issue', 3, { ...task, taskId: 'other', status: 'review' });
+  const options = { repos: ['a/b', 'c/d'], kind: 'issue', viewer: 'tester' };
+  const checked = await api.checkRemote(options);
+  assert.equal(checked.tasks['a/b#1'].status, 'running');
+  assert.deepEqual(calls().map(args => args[1]), ['user', 'repos/a/b/issues/1']);
+});
+
+test('task rate limits reach the panel, stop further sync requests and recover on the next successful check', async context => {
+  const { api, set, calls, item } = setup(context);
+  const task = { viewer: 'tester', host: 'github.com', runId: 'run', operation: 'push', status: 'pushing', workflowRole: 'maintainer' };
+  api.store.upsertTask('agy', 'a/b', 'issue', 1, { ...task, taskId: 'first' });
+  api.store.upsertTask('agy', 'a/b', 'issue', 3, { ...task, taskId: 'other' });
+  set({ 'repos/a/b/issues/1': { error: 'HTTP 403 API rate limit exceeded' }, 'repos/a/b/issues/3': { ...item, number: 3 } });
+  const limited = await api.listItems();
+  assert.match(limited.errors[0]?.error || '', /rate limit/);
+  assert.equal(calls().some(args => args[1] === 'repos/a/b/issues/3'), false);
+  set({ 'repos/a/b/issues/1': { error: 'HTTP 403 Forbidden' } });
+  const denied = await api.listItems();
+  assert.match(denied.tasks['a/b#1'].lastError, /Forbidden/);
+  assert.equal(calls().some(args => args[1] === 'repos/a/b/issues/3'), true);
+  const { isRateLimitError } = await import('../packages/core/polling.mjs');
+  assert.equal(isRateLimitError('HTTP 403 Forbidden'), false);
+  assert.equal(isRateLimitError(new Error('HTTP 429')), true);
+  set({ 'repos/a/b/issues/1': { ...item, state: 'closed' } });
+  const recovered = await api.listItems();
+  assert.deepEqual(recovered.errors, []);
+  assert.equal(recovered.tasks['a/b#1'].status, 'closed');
+  assert.doesNotMatch(recovered.tasks['a/b#1'].lastError || '', /Forbidden/);
+});
+
+test('remote PR review warnings propagate 429 without losing the submitted task', async context => {
+  const { api, set } = setup(context);
+  const task = api.store.upsertTask('agy', 'a/b', 'issue', 1, { viewer: 'tester', host: 'github.com', taskId: 'pr', runId: 'run',
+    operation: 'push', status: 'pr_submitted', workflowRole: 'contributor', headRepo: 'tester/b', head: 'topic', base: 'main', prNumber: 2 });
+  set({ 'repos/a/b/pulls/2': pull, 'repos/a/b/pulls/2/reviews': { error: 'HTTP 429' } });
+  const options = { repos: ['a/b'], kind: 'issue', viewer: 'tester', target: ids(task) };
+  const limited = await api.checkRemote(options);
+  assert.equal(limited.tasks['a/b#1'].status, 'pr_submitted');
+  assert.match(limited.errors[0].error, /429/);
+  set({ 'repos/a/b/pulls/2/reviews': [[]] });
+  assert.deepEqual((await api.checkRemote(options)).errors, []);
 });
 
 test('P1-6 rejects mismatched author even if committer and current email match', async (context) => {
@@ -1202,6 +1313,49 @@ test('filter=unclaimed returns unassigned and self-assigned open issues while ex
   assert.deepEqual(viaFallback.items.map(i => i.number), [10, 11]);
 });
 
+test('unclaimed fetches only requested remaining pages and reports the GitHub search ceiling', async context => {
+  const { api, set, item, calls } = setup(context);
+  const rows = Array.from({ length: 73 }, (_, index) => ({ ...item, number: index + 1,
+    repository_url: 'https://api.github.com/repos/a/b', assignees: [] }));
+  const query = 'q=repo:a/b is:issue is:open ';
+  set({
+    [query + 'no:assignee page=1']: { total_count: 73, items: rows.slice(0, 40) },
+    [query + 'no:assignee page=2']: { total_count: 73, items: rows.slice(40) },
+    [query + 'assignee:tester page=1']: { total_count: 0, items: [] },
+  });
+  const input = { repos: ['a/b'], filter: 'unclaimed', cacheTtlMs: 25_000 };
+  const first = await api.listItems(input);
+  assert.equal(first.items.length, 40);
+  assert.deepEqual(first.nextPages, [2, 0]);
+  const next = await api.listItems({ ...input, nextPages: first.nextPages });
+  assert.equal(next.items.length, 33);
+  assert.equal(next.items[32].number, 73);
+  assert.equal(next.nextPages, null);
+  assert.equal(calls().filter(args => args.includes('search/issues')).length, 3);
+  set({ [query + 'no:assignee page=25']: { total_count: 1001, items: rows.slice(0, 40) } });
+  const last = await api.listItems({ ...input, nextPages: [25, 0] });
+  assert.equal(last.nextPages, null);
+  assert.match(last.errors[0].error, /不完整/);
+});
+
+test('unclaimed pagination preserves its cursor on rate limits and isolates cooldown by viewer', async context => {
+  const { api, set, calls } = setup(context);
+  const input = { repos: ['a/b'], filter: 'unclaimed', nextPages: [2, 0] };
+  await assert.rejects(api.listItems({ ...input, nextPages: [26, 0] }), /页码/);
+  set({ 'search/issues': { error: 'HTTP 429' } });
+  const limited = await api.listItems(input);
+  assert.deepEqual(limited.nextPages, [2, 0]);
+  assert.equal(calls().some(args => args[1]?.startsWith('repos/')), false);
+  const count = calls().length;
+  const cooling = await api.listItems(input);
+  assert.match(cooling.errors[0].error, /频率受限/);
+  assert.equal(calls().length, count);
+  set({ user: 'second', 'search/issues': { total_count: 0, items: [] } });
+  const switched = await api.listItems({ filter: 'unclaimed' });
+  assert.deepEqual(switched.errors, []);
+  assert.equal(calls().filter(args => args.includes('search/issues')).length, 3);
+});
+
 test('listMultiRepoItems caches repeated reads and force=true bypasses cache', async (context) => {
   const { calls } = setup(context);
   github.clearListCache();
@@ -1211,4 +1365,27 @@ test('listMultiRepoItems caches repeated reads and force=true bypasses cache', a
   assert.equal(calls().length, afterFirst);
   await github.listMultiRepoItems({ repos: ['a/b'], kind: 'issue', filter: 'open', viewer: 'tester', cacheTtlMs: 30_000, force: true });
   assert.ok(calls().length > afterFirst);
+});
+
+test('account switches isolate item, repository search and permission caches without extra polling requests', async context => {
+  const { api, calls, set, repo, item } = setup(context);
+  const list = force => api.listItems({ repos: ['a/b'], force, cacheTtlMs: 30_000 });
+  const search = () => api.searchRepos({ query: 'project' });
+  const identityCalls = () => calls().filter(args => args[1] === 'user').length;
+  set({ 'search/repositories': { items: [{ full_name: 'tester/project' }] } });
+  await list(false);
+  await list(false);
+  assert.equal(identityCalls(), 1);
+  assert.equal((await search()).items[0].repo, 'tester/project');
+  set({ user: 'second-account', 'repos/a/b/issues': [{ ...item, title: 'second only' }],
+    'repos/a/b': { ...repo, permissions: { push: false } }, 'search/repositories': { items: [{ full_name: 'second/project' }] } });
+  const next = await list(false);
+  assert.equal(next.viewer, 'second-account');
+  assert.equal(next.items[0].allowedActions.close, false);
+  assert.equal((await search()).items[0].repo, 'second/project');
+  set({ user: 'tester', 'repos/a/b/issues': [{ ...item, title: 'first again' }], 'repos/a/b': repo });
+  assert.equal((await list(false)).items[0].title, 'first again');
+  const before = identityCalls();
+  await list(true);
+  assert.equal(identityCalls(), before + 1);
 });

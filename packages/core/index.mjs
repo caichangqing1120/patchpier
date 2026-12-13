@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import * as gh from './github.mjs';
 import { host } from './github.mjs';
+import { isRateLimitError, shouldPollTask } from './polling.mjs';
 import { PluginStateStore, makeTaskKey } from './state.mjs';
 import { styleApi, styles, resolveEffectiveReplyStyle, templateFor, buildMottyReplyDraft, buildSolvePrompt,
   buildPushAndReplyMessage, findUnfilledPlaceholders } from './reply-styles.mjs';
@@ -48,9 +49,11 @@ function callback(task) {
 }
 
 async function remoteFacts(task, prUrl) {
-  const item = await gh.getItem(task);
-  const facts = { itemState: item.state };
-  if (task.kind === 'issue' && task.workflowRole !== 'contributor') return { ...facts, status: item.state === 'closed' ? 'closed' : 'unknown' };
+  const facts = {};
+  if (task.kind === 'issue') {
+    facts.itemState = (await gh.getItem(task)).state;
+    if (task.workflowRole !== 'contributor') return { ...facts, status: facts.itemState === 'closed' ? 'closed' : 'unknown', lastError: '' };
+  }
   let number = task.prNumber || (task.kind === 'pr' ? task.number : 0);
   if (prUrl) {
     const id = Number(prUrl.split('/').at(-1));
@@ -63,6 +66,7 @@ async function remoteFacts(task, prUrl) {
     number = matches[0].number;
   }
   const pr = await gh.getPrSummary({ repo: task.repo, number });
+  if (task.kind === 'pr') facts.itemState = pr.state;
   if (pr.headRepo.toLowerCase() !== (task.headRepo || '').toLowerCase() || pr.headRef !== task.head || pr.baseRef !== task.base ||
       (task.workflowRole !== 'maintainer' && pr.author.login.toLowerCase() !== task.viewer.toLowerCase())) throw new Error('PR 来源或分支不匹配');
   const closed = pr.merged || pr.state === 'closed';
@@ -372,27 +376,27 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
     return deliver(claimed, { ...ref, message: message + callback(claimed), projectId });
   }
 
-  async function syncTaskStates(repos, kind, viewer, listedItems = [], { force = false } = {}) {
+  async function syncTaskStates(repos, kind, viewer, listedItems, errors, { force = false, remoteOnly = false, target } = {}) {
     const tasks = store.getTasksForRepos(platform, repos, kind, viewer, host);
     const active = Object.values(tasks).filter(task => !task.historical && ['running', 'pushing'].includes(task.status));
-    const live = active.length && hostHooks.resolveSessionStates ? await hostHooks.resolveSessionStates(active) : {};
+    const live = !target && active.length && hostHooks.resolveSessionStates ? await hostHooks.resolveSessionStates(active) : {};
     const listedByKey = new Map((listedItems || []).map(it => [`${it.repo}#${it.number}`, it]));
     const paths = new Map();
     for (const [id, task] of Object.entries(tasks)) {
       if (task.historical || ['cancelled', 'closed'].includes(task.status)) continue;
+      if (target && (task.taskId !== target.taskId || task.runId !== target.runId)) continue;
+      if (!force && (remoteOnly || task.status === 'pr_submitted') && !shouldPollTask(task)) continue;
       const session = live?.[task.sessionId];
       const stopped = session?.state === 'stopped' || (!session?.state && session?.exists && session.running === false);
       let patch = {};
       try {
         if (task.operation === 'push' && ['unknown', 'pr_submitted', 'pushing', 'failed'].includes(task.status)) {
-          if (!force && task.status === 'pr_submitted' && !process.env.MOCK_HOME && Date.now() - (Date.parse(task.updatedAt || '') || 0) < 120_000) {
-            continue;
-          }
           const facts = await remoteFacts(task);
           if (facts.status !== 'unknown' || stopped || task.status === 'unknown' || session?.state === 'missing') patch = facts;
+          else if (isRateLimitError(facts.lastError)) patch.lastError = facts.lastError;
         } else if (['running', 'review'].includes(task.status)) {
           const item = listedByKey.get(id) || await gh.getItem(task);
-          if (item.state !== 'open') patch.status = 'closed';
+          if (item.state !== 'open') patch = { status: 'closed', itemState: item.state, lastError: '' };
           else if (task.status === 'running' && stopped) {
             tasks[id] = (await reportStageResult({ ...task, outcome: 'succeeded', stage: 'review' })).task;
             continue;
@@ -410,6 +414,10 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
       if (Object.keys(patch).length) tasks[id] = change(task, viewer, entry => {
         if (entry.status === task.status) Object.assign(entry, patch);
       }).task;
+      if (isRateLimitError(patch.lastError)) {
+        errors.push({ repo: id, error: patch.lastError });
+        break;
+      }
     }
     return tasks;
   }
@@ -483,8 +491,8 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
     },
     async listAccountRepos({ force = true } = {}) { return { ok: true, accountRepos: await gh.listUserRepos({ store, viewer: await identity({}, { fresh: true }), force }) }; },
     async searchRepos({ query = '', perPage = 8 } = {}) {
-      await identity({}, { fresh: false });
-      const items = await gh.searchRepositories({ query, perPage });
+      const viewer = await identity({}, { fresh: false });
+      const items = await gh.searchRepositories({ query, perPage, viewer });
       const state = items.length ? store.rememberRemoteRepos(items) : store.load();
       return { ok: true, query: String(query || '').trim(), items, recentRemoteRepos: state.recentRemoteRepos || [] };
     },
@@ -505,17 +513,32 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
       const forkRepo = matches.find(m => m.forkRepo)?.forkRepo || accountFork || '';
       return { ok: true, repo: slug, matches, forkRepo };
     },
-    async listItems(input = {}) {
+    async checkRemote({ repos, kind, viewer: expected, target }) {
       const viewer = await identity({}, { fresh: false });
+      if (expected && expected !== viewer) return { ok: false, viewer, tasks: {}, errors: [] };
+      if (target) {
+        const task = current(store.load(), target, viewer);
+        if (task.operation !== 'push' || !['pr_submitted', 'unknown'].includes(task.status) ||
+            task.kind !== kind || !repos.includes(task.repo)) throw new Error('该任务不可核查，请刷新');
+      }
+      const errors = [];
+      const tasks = await syncTaskStates(repos, kind, viewer, [], errors, { remoteOnly: true, force: !!target, target });
+      return { ok: true, tasks, viewer, errors };
+    },
+    async listItems(input = {}) {
+      const force = input.force === true;
+      const viewer = await identity({}, { fresh: force });
       const state = store.load();
       const repos = input.repos ?? (input.repo ? [input.repo] : state.selectedRepos);
       const kind = input.kind || 'issue';
-      const force = input.force === true;
       const data = await gh.listMultiRepoItems({ ...input, viewer, repos, kind, force });
-      const tasks = await syncTaskStates(data.repos, kind, viewer, data.items, { force });
-      const meta = {};
-      const errors = [...(data.errors || [])];
-      const settled = await Promise.allSettled(data.repos.map(async repo => [repo, await gh.repoMetadata(repo, viewer, store)]));
+      const errors = [...data.errors];
+      const limited = () => errors.some(entry => isRateLimitError(entry.error));
+      const tasks = input.nextPages || limited()
+        ? store.getTasksForRepos(platform, data.repos, kind, viewer, host)
+        : await syncTaskStates(data.repos, kind, viewer, data.items, errors, { force });
+      const meta = limited() ? state.repoMetaCache[host]?.[viewer] || {} : {};
+      const settled = limited() ? [] : await Promise.allSettled(data.repos.map(async repo => [repo, await gh.repoMetadata(repo, viewer, store)]));
       for (let i = 0; i < settled.length; i++) {
         if (settled[i].status === 'fulfilled') {
           const [repo, info] = settled[i].value;
@@ -603,5 +626,5 @@ export const routes = {
   '/styles/save': 'saveReplyStyle', '/styles/delete': 'deleteReplyStyle', '/styles/default': 'setDefaultReplyStyle',
   '/solve': 'startSolve', '/verify': 'startVerify', '/push-reply': 'triggerPushReply', '/direct-reply': 'directReplyAndClose',
   '/reopen': 'reopen', '/tasks/record': 'recordTask', '/tasks/cancel': 'cancelTask', '/tasks/dispatch-ack': 'confirmDispatch',
-  '/tasks/report-stage': 'reportStageResult', '/tasks/confirm-first': 'confirmFirstStage',
+  '/tasks/report-stage': 'reportStageResult', '/tasks/confirm-first': 'confirmFirstStage', '/tasks/check-remote': 'checkRemote',
 };
