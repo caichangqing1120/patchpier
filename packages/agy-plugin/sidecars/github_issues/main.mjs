@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Response, SidecarApp } from 'sidecar_sdk';
 import { createGithubIssuesApi, routes } from './core.bundle.mjs';
@@ -10,27 +10,9 @@ const WEB_DIR = join(__dirname, 'web');
 const LS_ADDR = process.env.ANTIGRAVITY_LS_ADDRESS || 'localhost:5387';
 const CSRF_TOKEN = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
 
-function normPath(raw) {
-  let v = String(raw || '').trim();
-  if (!v) return '';
-  if (v.startsWith('file://')) {
-    try { v = fileURLToPath(v); } catch { return ''; }
-  }
-  return resolve(v).replace(/\/+$/, '') || '/';
-}
-
 function isRealProjectId(id) {
   const s = String(id || '').trim();
   return !!s && !/^github-issues\/github_issues$/i.test(s);
-}
-
-function pathMatchesWorkspaces(localPath, workspacePaths = []) {
-  const target = normPath(localPath);
-  if (!target) return false;
-  return (Array.isArray(workspacePaths) ? workspacePaths : []).some((w) => {
-    const root = normPath(w);
-    return !!root && (target === root || target.startsWith(root + '/'));
-  });
 }
 
 async function callConversationService(method, body) {
@@ -65,7 +47,9 @@ const hostHooks = {
           const runState = conv?.state?.runState || conv?.conversation?.state?.runState || '';
           const state = ['RUN_STATE_RUNNING', 'RUN_STATE_CANCELLING'].includes(runState) ? 'running'
             : ['RUN_STATE_STOPPED', 'RUN_STATE_IDLE', 'RUN_STATE_COMPLETED'].includes(runState) ? 'stopped' : 'error';
-          out[id] = { state, runState };
+          const metadata = conv?.metadata || conv?.conversation?.metadata;
+          const projectId = metadata?.projectId || metadata?.project_id;
+          out[id] = { state, runState, projectId: isRealProjectId(projectId) ? projectId.trim() : '' };
         } catch (error) {
           out[id] = { state: error.status === 404 ? 'missing' : 'error', error: error.message };
         }
@@ -74,18 +58,11 @@ const hostHooks = {
     return out;
   },
 
-  async startSolveSession({ title, prompt, projectId, cwd, currentProjectId, currentWorkspacePaths, repo, kind, number }) {
+  async startSolveSession({ title, prompt, cwd, currentProjectId, repo, kind, number }) {
     let resolvedProjectId = '';
-    if (isRealProjectId(projectId)) {
-      resolvedProjectId = String(projectId).trim();
-    } else if (cwd) {
-      const remembered = api.store.resolveAgyProject(cwd);
-      if (remembered) {
-        resolvedProjectId = remembered;
-      } else if (isRealProjectId(currentProjectId) && pathMatchesWorkspaces(cwd, currentWorkspacePaths)) {
-        resolvedProjectId = String(currentProjectId).trim();
-        api.store.rememberAgyProject([cwd], resolvedProjectId);
-      }
+    if (cwd) {
+      resolvedProjectId = api.store.resolveAgyProject(cwd);
+      if (!resolvedProjectId) throw new Error('无法确认目标目录对应的 AGY 项目，请在该项目中打开 PatchPier');
     } else if (isRealProjectId(currentProjectId)) {
       resolvedProjectId = String(currentProjectId).trim();
     } else if (isRealProjectId(sidecar.config?.projectId)) {
@@ -103,7 +80,7 @@ const hostHooks = {
       const res = await callConversationService('CreateConversation', payload);
       const id = res?.conversation?.id || res?.id || '';
       if (id) {
-        return { sessionId: id };
+        return { sessionId: id, projectId: resolvedProjectId };
       }
       throw new Error('会话创建结果未知，请在宿主中核查');
     } catch (err) {
@@ -115,20 +92,13 @@ const hostHooks = {
     if (!id) {
       throw new Error('无法创建解决会话，请确认 Antigravity Language Server 正在运行。');
     }
-    return { sessionId: id };
+    return { sessionId: id, projectId: resolvedProjectId };
   },
 
-  async sendSessionMessage({ sessionId, message, projectId, cwd }) {
-    let resolvedProjectId = isRealProjectId(projectId) ? String(projectId).trim() : '';
-    if (!resolvedProjectId && cwd) resolvedProjectId = api.store.resolveAgyProject(cwd);
-    if (!resolvedProjectId) {
-      try {
-        const conv = await callConversationService('GetConversation', { conversationId: sessionId });
-        const pid = conv?.metadata?.projectId || conv?.conversation?.metadata?.projectId || '';
-        if (isRealProjectId(pid)) resolvedProjectId = pid;
-      } catch {}
-    }
-    const result = await sidecar.sendMessage(sessionId, message, { projectId: resolvedProjectId || undefined });
+  async sendSessionMessage({ sessionId, message, projectId, task, cwd }) {
+    const original = task.projectId || api.store.resolveAgyProject(cwd);
+    if (!original || (projectId && original !== projectId)) throw new Error('无法确认原会话所属的 AGY 项目');
+    const result = await sidecar.sendMessage(sessionId, message, { projectId: original });
     if (result?.ok === false) throw new Error(result.error?.message || '消息投递失败');
     return { ok: true };
   },

@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { transformSync } from 'esbuild';
 
 import {
   PluginStateStore,
@@ -82,20 +83,25 @@ test('normalizeRepoSlug parses slugs and GitHub URLs', () => {
 
 const ref = { repo: 'a/b', number: 1, kind: 'issue' };
 
-test('AGY and DSH bundles expose the same guarded routes; ambiguous AGY creation cannot start two sessions', async context => {
-  const mock = fixture(context, true);
+async function agyHost(context) {
   const dir = temp(context);
   const sdk = join(dir, 'node_modules', 'sidecar_sdk');
   mkdirSync(sdk, { recursive: true });
   writeFileSync(join(sdk, 'package.json'), JSON.stringify({ type: 'module', main: 'index.js' }));
-  writeFileSync(join(sdk, 'index.js'), `export const routes=new Map(); export class Response {}
+  writeFileSync(join(sdk, 'index.js'), `export const routes=new Map(), sent=[]; export class Response {}
     export class SidecarApp {
       page(){} api(path, handler, method){if(method==='POST')routes.set(path,handler)}
+      sendMessage(sessionId, message, { projectId }) { sent.push({sessionId, projectId}); return {ok:true}; }
       startConversation(){return {id:'unwanted-duplicate'}} async run(){}
     }`);
   for (const file of ['main.mjs', 'core.bundle.mjs']) copyFileSync(join('packages/agy-plugin/sidecars/github_issues', file), join(dir, file));
   await import(pathToFileURL(join(dir, 'main.mjs')));
-  const { routes } = await import(pathToFileURL(join(sdk, 'index.js')));
+  return import(pathToFileURL(join(sdk, 'index.js')));
+}
+
+test('AGY and DSH bundles expose the same guarded routes; ambiguous AGY creation cannot start two sessions', async context => {
+  const mock = fixture(context, true);
+  const { routes } = await agyHost(context);
   const dsh = await import('../packages/dsh-plugin/bundle/host.js');
   let prefix;
   dsh.apply({ effect: run => run(), webServer: { register: value => { prefix = value; } } });
@@ -114,7 +120,8 @@ test('AGY and DSH bundles expose the same guarded routes; ambiguous AGY creation
   }
   const styles = await routes.get('/api/styles/list')({});
   assert.deepEqual((await post('/styles/list')).data, styles);
-  await post('/repos/config', { repo: ref.repo, roleMode: 'contributor', localPath: repository(temp(context)) });
+  const localPath = repository(temp(context));
+  await post('/repos/config', { repo: ref.repo, roleMode: 'contributor', localPath });
   const write = { ...ref, close: true, body: 'text' };
   await assert.rejects(routes.get('/api/direct-reply')(write), /权限/);
   assert.equal((await post('/direct-reply', write)).statusCode, 400);
@@ -122,7 +129,35 @@ test('AGY and DSH bundles expose the same guarded routes; ambiguous AGY creation
   const original = globalThis.fetch;
   context.after(() => { globalThis.fetch = original; });
   globalThis.fetch = async () => { throw new Error('lost ACK'); };
-  await assert.rejects(routes.get('/api/solve')(ref), /lost ACK/);
+  await assert.rejects(routes.get('/api/solve')({ ...ref, currentProjectId: 'projectB', workspacePaths: [localPath] }), /lost ACK/);
+});
+
+test('AGY rejects an unbound local project and resumes the original session after switching projects', async context => {
+  fixture(context, true);
+  const { routes, sent } = await agyHost(context);
+  const localPath = repository(temp(context));
+  const otherPath = temp(context);
+  await routes.get('/api/repos/config')({ ...ref, localPath });
+  const original = globalThis.fetch;
+  context.after(() => { globalThis.fetch = original; });
+  const created = [];
+  globalThis.fetch = async (url, request) => {
+    const payload = JSON.parse(request.body);
+    if (url.endsWith('/CreateConversation')) {
+      created.push(payload.projectId);
+      return Response.json({ id: 'sessionB' });
+    }
+    assert.equal(payload.conversationId, 'sessionB');
+    return Response.json({ conversation: { metadata: { projectId: 'projectB' }, state: { runState: 'RUN_STATE_IDLE' } } });
+  };
+  const otherProject = { currentProjectId: 'projectA', projectId: 'projectA', workspacePaths: [otherPath] };
+  await assert.rejects(routes.get('/api/solve')({ ...ref, ...otherProject }), /AGY 项目/);
+  assert.deepEqual(created, []);
+  const { task } = await routes.get('/api/solve')({ ...ref, currentProjectId: 'projectB', workspacePaths: [localPath] });
+  assert.deepEqual(created, ['projectB']);
+  await routes.get('/api/tasks/report-stage')(result(task));
+  await routes.get('/api/push-reply')({ ...ref, ...ids(task), ...otherProject });
+  assert.deepEqual(sent, [{ sessionId: 'sessionB', projectId: 'projectB' }]);
 });
 test('U5 drafts isolate accounts and kinds and reject stale async replacements', async () => {
   const { draftStore } = await import('../packages/agy-plugin/sidecars/github_issues/web/panel.mjs');
@@ -300,6 +335,27 @@ test('R4 comment checkpoint survives close failure; comment-only never closes', 
   const comment = await api.directReplyAndClose({ ...ref, body: 'note', close: false });
   assert.notEqual(comment.task.status, 'closed');
   assert.ok(comment.task.lastReplyUrl);
+});
+
+for (const closeOnly of [false, true]) test(`R4 author recovers a timed-out close without replaying writes (closeOnly=${closeOnly})`, async context => {
+  const { api, calls, set, repo, item } = setup(context);
+  const target = closeOnly ? { ...ref, kind: 'pr', number: 2 } : ref;
+  const endpoint = closeOnly ? 'repos/a/b/pulls/2' : 'repos/a/b/issues/1';
+  const own = closeOnly ? pull : { ...item, user: { login: 'tester' } };
+  const request = { ...target, body: closeOnly ? '' : 'resolved', close: true, closeOnly };
+  set({ 'repos/a/b': { ...repo, permissions: { push: false } }, [endpoint]: own, close: { error: 'timeout' } });
+  await assert.rejects(api.directReplyAndClose(request), /timeout/);
+  set({ [endpoint]: { ...own, state: 'closed' } });
+  const detail = await api.getDetail(target);
+  assert.equal(detail.allowedActions.reopen, false);
+  assert.equal(detail.allowedActions.close, false);
+  assert.equal(detail.pendingDirect.closeOnly, closeOnly);
+  await assert.rejects(api.directReplyAndClose({ ...request, closeOnly: false, body: 'different' }), /权限/);
+  const recovered = await api.directReplyAndClose({ ...target, ...detail.pendingDirect });
+  assert.equal(recovered.task.status, 'closed');
+  assert.equal((await api.getDetail(target)).pendingDirect, null);
+  assert.equal(calls().filter(args => args.includes('POST')).length, closeOnly ? 0 : 1);
+  assert.equal(calls().filter(args => args.includes('close')).length, 1);
 });
 
 test('P0-5 validates fork parent and rejects conflicting push URLs', async (context) => {
@@ -959,6 +1015,58 @@ test('DSH client bundle exports slots injection and renders main slot safely wit
   assert.equal(slots.main({ sessionId: 's1' }).t, 'div');
 });
 
+test('DSH subscribes when sessions arrive after mount, releases them and supports docking', async () => {
+  const callbacks = new Map();
+  const reports = [];
+  let panel, main, dispose, opened;
+  const react = {
+    createElement: () => ({}),
+    useRef: value => ({ current: value ?? { attachShadow: () => ({ replaceChildren() {} }) } }),
+    useEffect: effect => { dispose = effect(); },
+  };
+  const requireMock = name => name === 'react' ? react : { mountPanel(root, host) { panel = host; return () => {}; } };
+  const fetchMock = async (url, request) => {
+    reports.push(JSON.parse(request.body));
+    return Response.json({ ok: true });
+  };
+  const source = readFileSync('packages/dsh-plugin/src/client.jsx', 'utf8');
+  const { code } = transformSync(source, { loader: 'jsx', format: 'cjs' });
+  const client = { exports: {} };
+  new Function('module', 'require', 'document', 'fetch', code)(client, requireMock, { createElement: () => ({}) }, fetchMock);
+  client.exports.apply({
+    slots: { inject: (name, register) => register(), register(meta, component) { if (meta.name === 'main') main = component; } },
+    inject(names, callback) { if (names.length === 1) callbacks.set(names[0], callback); },
+  });
+  function inject(name, service) {
+    let cleanup;
+    callbacks.get(name)({ [name]: service, effect: callback => { cleanup = callback(); } });
+    return cleanup;
+  }
+  main();
+  const task = { ...ref, taskId: 'task', runId: 'run', status: 'running', operation: 'solve', sessionId: 'session' };
+  panel.observe([task], () => {}, assert.fail);
+  const listeners = new Set();
+  const row = { running: true };
+  const sessions = { list: {
+    getSnapshot: () => ({ byId: { session: row } }),
+    subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+  } };
+  const unload = inject('sessions', sessions);
+  assert.equal(listeners.size, 1);
+  unload();
+  assert.equal(listeners.size, 0);
+  const reloaded = inject('sessions', sessions);
+  row.running = false;
+  for (const listener of listeners) { listener(); listener(); }
+  assert.deepEqual(reports, [{ ...result(task), sessionId: 'session' }]);
+  inject('sidebarRight', { openTab: name => { opened = name; } });
+  panel.dock();
+  assert.equal(opened, 'github-issues');
+  dispose();
+  reloaded();
+  assert.equal(listeners.size, 0);
+});
+
 test('PluginStateStore remembers and resolves Antigravity projects by localPath while ignoring sidecar projectId', (context) => {
   const store = new PluginStateStore(join(temp(context), 'agy-proj.json'));
   store.rememberAgyProject(['file:///tmp/workspace/viva'], 'proj-viva-1');
@@ -968,11 +1076,13 @@ test('PluginStateStore remembers and resolves Antigravity projects by localPath 
   assert.equal(store.resolveAgyProject('/tmp/workspace/other'), '');
 });
 
-test('filter=mine queries GitHub search/issues with involves:viewer across repos and falls back cleanly', async (context) => {
-  const { api, set, repo } = setup(context);
+test('filter=mine follows GitHub search pages, preserves discussions and warns on partial results', async (context) => {
+  const { api, set, repo, calls, item } = setup(context);
+  const discussed = { ...item, number: 32, repository_url: 'https://api.github.com/repos/a/b', comments: 1 };
   set({
     'repos/a/b': { ...repo, permissions: { push: false } },
-    'search/issues': {
+    'search/issues': [{
+      total_count: 2,
       items: [
         {
           number: 471,
@@ -989,18 +1099,42 @@ test('filter=mine queries GitHub search/issues with involves:viewer across repos
           body: 'claimed',
         },
       ],
-    },
+    }, { total_count: 2, items: [discussed] }],
   });
   const mine = await api.listItems({ repos: ['a/b'], kind: 'issue', filter: 'mine' });
-  assert.equal(mine.items.length, 1);
+  assert.deepEqual(mine.items.map(entry => entry.number), [471, 32]);
+  assert.deepEqual(mine.errors, []);
+  const query = calls().find(args => args.includes('search/issues'));
+  assert.ok(query.includes('--paginate') && query.includes('--slurp'));
+  assert.ok(query.some(arg => arg.includes('involves:tester')));
   assert.equal(mine.items[0].number, 471);
   assert.equal(mine.items[0].assignees[0].login, 'tester');
   assert.equal(mine.items[0].allowedActions.solve, true);
 
-  // Fallback to REST when search/issues fails
-  set({ 'search/issues': { error: 'HTTP 403 rate limit' } });
+  for (const partial of [{ incomplete_results: true }, { total_count: 1001 }]) {
+    set({ 'search/issues': [{ ...partial, items: [discussed] }] });
+    const result = await api.listItems({ repos: ['a/b'], filter: 'mine' });
+    assert.deepEqual(result.items.map(entry => entry.number), [32]);
+    assert.match(result.errors[0].error, /不完整/);
+  }
+  set({ 'search/issues': { error: 'HTTP 403 rate limit' },
+    'repos/a/b/issues': [discussed, { ...item, number: 77, assignees: [{ login: 'tester' }] }] });
   const fallback = await api.listItems({ repos: ['a/b'], kind: 'issue', filter: 'mine' });
-  assert.equal(Array.isArray(fallback.items), true);
+  assert.deepEqual(fallback.items.map(entry => entry.number), [77]);
+  assert.match(fallback.errors[0].error, /不完整.*403/);
+});
+
+test('Direct reply requires explicit close-only intent and defaults to comment only', async context => {
+  const { api, calls } = setup(context);
+  for (const input of [{}, { close: true }, { body: '  ', close: true }, { body: false, close: true },
+    { close: true, closeOnly: 'true' }, { closeOnly: true }, { closeOnly: true, close: true, body: 'comment' },
+    { close: true, closeOnly: true, mergePr: true }]) {
+    await assert.rejects(api.directReplyAndClose({ ...ref, ...input }), /无效/);
+  }
+  assert.equal(calls().length, 0);
+  await api.directReplyAndClose({ ...ref, body: 'just a comment' });
+  assert.equal(calls().filter(args => args.includes('POST')).length, 1);
+  assert.ok(!calls().some(args => args.includes('close')));
 });
 
 test('External contributor can close own open issue or PR (with or without comment) but cannot merge or close others', async (context) => {
@@ -1017,7 +1151,7 @@ test('External contributor can close own open issue or PR (with or without comme
   assert.equal(ownIssue.allowedActions.mergePr, false);
 
   // Direct close without comment on own issue
-  const closedIssue = await api.directReplyAndClose({ ...ref, body: '', close: true });
+  const closedIssue = await api.directReplyAndClose({ ...ref, body: '', close: true, closeOnly: true });
   assert.equal(closedIssue.task.status, 'closed');
   assert.ok(calls().some(args => args.includes('issue') && args.includes('close')));
 
@@ -1026,9 +1160,10 @@ test('External contributor can close own open issue or PR (with or without comme
   assert.equal(ownPr.allowedActions.close, true);
   assert.equal(ownPr.allowedActions.mergePr, false);
   await assert.rejects(api.directReplyAndClose({ repo: 'a/b', kind: 'pr', number: 2, body: 'merge', close: false, mergePr: true }), /权限/);
-  const closedPr = await api.directReplyAndClose({ repo: 'a/b', kind: 'pr', number: 2, body: '', close: true });
+  const closedPr = await api.directReplyAndClose({ repo: 'a/b', kind: 'pr', number: 2, body: '', close: true, closeOnly: true });
   assert.equal(closedPr.task.status, 'closed');
   assert.ok(calls().some(args => args.includes('pr') && args.includes('close')));
+  assert.ok(!calls().some(args => args.includes('POST')));
 
   // Comment-only still rejects empty body
   await assert.rejects(api.directReplyAndClose({ repo: 'a/b', kind: 'pr', number: 2, body: '', close: false }), /无效/);

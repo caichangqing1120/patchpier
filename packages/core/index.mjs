@@ -82,6 +82,11 @@ function directBusy(record) {
   }
 }
 
+function canFinishOwnClose(record, item, actions) {
+  return actions.ownItem && item.state === 'closed' && record.close && !record.mergePr &&
+    (record.closeOnly === true || !!record.evidence?.commentUrl);
+}
+
 function sameTarget(entry, target, targetHost) {
   return entry && (entry.host || 'github.com') === targetHost &&
     (entry.viewer || '').toLowerCase() === (target.viewer || '').toLowerCase() &&
@@ -158,8 +163,9 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
     const suggestedTemplate = templateFor(item, input.template);
     const workflowRole = allowedActions.workflowRole;
     const direct = state.directReplies?.[key({ repo, kind, number, viewer })];
-    const pendingDirect = direct && !direct.done && !directBusy(direct) && (workflowRole === 'maintainer' || allowedActions.close)
-      ? { mergePr: direct.mergePr, close: direct.close, body: direct.body, mergeMethod: direct.mergeMethod } : null;
+    const pendingDirect = direct && !direct.done && !directBusy(direct) &&
+      (workflowRole === 'maintainer' || allowedActions.close || canFinishOwnClose(direct, item, allowedActions))
+      ? { mergePr: direct.mergePr, close: direct.close, closeOnly: direct.closeOnly === true, body: direct.body, mergeMethod: direct.mergeMethod } : null;
     const replyDraft = buildMottyReplyDraft({ ...input, style, item, workflowRole, shortSha: matchedSha, targetVersion, template: suggestedTemplate });
     return { ...config(state), repo, kind, number, viewer, task, allowedActions, pendingDirect, workflowRole, binding, localPath, gitInfo,
       relatedCommits, matchedSha, verifiedByCode: false, detail: item, targetVersion, suggestedTemplate, replyDraft, style, base: item.baseRef || repoMeta.defaultBranch };
@@ -203,12 +209,13 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
     return { ...data, prompt, title: `${operation === 'verify' ? '核查 ' : ''}#${detail.number} ${detail.title}`.slice(0, 100) };
   }
 
-  async function confirmDispatch(input) {
+  async function confirmDispatch(input, projectId) {
     const viewer = await identity(input);
     return change(input, viewer, task => {
       if (typeof input.delivered !== 'boolean') throw new Error('缺少投递结果');
       if (task.delivered !== undefined && task.delivered !== input.delivered) throw new Error('投递回执冲突');
       if (input.delivered && input.sessionId) task.sessionId = input.sessionId;
+      if (projectId) task.projectId = projectId;
       if (task.outcome || !['dispatching', 'pushing'].includes(task.status)) return;
       task.delivered = input.delivered;
       if (input.delivered) task.status = task.operation === 'push' ? 'pushing' : 'running';
@@ -216,10 +223,10 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
     });
   }
 
-  async function deliver(task, prepared, projectId, context = {}) {
+  async function deliver(task, prepared) {
     const push = task.operation === 'push';
     const hook = push ? hostHooks.sendSessionMessage : hostHooks.startSolveSession;
-    const payload = { ...prepared, task, sessionId: task.sessionId, cwd: task.localPath, projectId, ...context };
+    const payload = { ...prepared, task, sessionId: task.sessionId, cwd: task.localPath };
     if (!hook) return { ...payload, ok: true, clientManaged: true };
     let response;
     try {
@@ -230,7 +237,7 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
       throw error;
     }
     const sessionId = task.sessionId || response.sessionId;
-    const ack = await confirmDispatch({ ...task, delivered: true, sessionId });
+    const ack = await confirmDispatch({ ...task, delivered: true, sessionId }, response.projectId);
     return { ...payload, ...ack, sessionId, clientManaged: false };
   }
 
@@ -251,13 +258,9 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
         (previous?.operation === 'push' && ['unknown', 'pr_submitted'].includes(previous.status)))) throw new Error('任务正在执行或需要核查远端');
       state.tasks[id] = task;
     });
-    if (input.currentProjectId && input.currentWorkspacePaths?.length) {
-      store.rememberAgyProject(input.currentWorkspacePaths, input.currentProjectId);
-    }
-    return deliver(task, { ...prepared, prompt: prepared.prompt + callback(task) }, input.projectId, {
-      currentProjectId: input.currentProjectId || '',
-      currentWorkspacePaths: input.currentWorkspacePaths || input.workspacePaths || [],
-    });
+    const paths = input.currentWorkspacePaths || input.workspacePaths;
+    if (platform === 'agy' && input.currentProjectId && paths?.length) store.rememberAgyProject(paths, input.currentProjectId);
+    return deliver(task, { ...prepared, prompt: prepared.prompt + callback(task), currentProjectId: input.currentProjectId });
   }
 
   async function reportStageResult(input) {
@@ -306,9 +309,11 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
     const retry = input.retry === true;
     const { item, allowedActions, repoMeta } = await inspect(input, false);
     if (!allowedActions[retry ? 'retry' : 'push']) throw new Error('未获推送授权或任务不在待审阅状态');
+    let projectId;
     if (hostHooks.resolveSessionStates) {
       const live = (await hostHooks.resolveSessionStates([task]))[task.sessionId];
       if (!live || live.exists === false || ['error', 'missing'].includes(live.state)) throw new Error('无法确认原会话');
+      projectId = live.projectId;
     }
     const binding = await gh.detectRepoFromPath(state.localPaths[repo], viewer);
     if (!binding || JSON.stringify(binding) !== JSON.stringify(task.binding)) throw new Error('工作目录或远端已变更');
@@ -364,7 +369,7 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
       Object.assign(entry, { status: 'pushing', operation: 'push', runId: randomUUID(), evidence, lastError: '', targetVersion,
         headRepo, head, forkRepo: contribute ? headRepo : forkRepo, delivered: undefined, outcome: undefined, signature: undefined });
     }).task;
-    return deliver(claimed, { ...ref, message: message + callback(claimed) }, input.projectId);
+    return deliver(claimed, { ...ref, message: message + callback(claimed), projectId });
   }
 
   async function syncTaskStates(repos, kind, viewer, listedItems = []) {
@@ -407,12 +412,12 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
   }
 
   async function directReplyAndClose(input) {
-    const { body = '', close = true, mergePr = false, mergeMethod = 'squash' } = input;
-    const trimmed = String(body || '').trim();
-    const closeOnly = close === true && mergePr === false && !trimmed;
-    if (!closeOnly && findUnfilledPlaceholders(body).length) throw new Error('回复仍包含未填写的模板占位符');
-    if ((!trimmed && !closeOnly) || typeof close !== 'boolean' || typeof mergePr !== 'boolean' || (close && mergePr) ||
+    const { body = '', close = false, closeOnly = false, mergePr = false, mergeMethod = 'squash' } = input;
+    if (typeof body !== 'string' || typeof close !== 'boolean' || typeof closeOnly !== 'boolean' || typeof mergePr !== 'boolean' ||
+        (close && mergePr) || (closeOnly ? !close || body.trim() : !body.trim()) ||
         !['merge', 'squash', 'rebase'].includes(mergeMethod)) throw new Error('回复内容或动作组合无效');
+    const trimmed = body.trim();
+    if (findUnfilledPlaceholders(trimmed).length) throw new Error('回复仍包含未填写的模板占位符');
     const { item, allowedActions, viewer, repo, kind, number } = await inspect(input, false);
     const id = key({ ...item, viewer });
     const hash = createHash('sha256').update(JSON.stringify([trimmed, close, mergePr, mergeMethod])).digest('hex');
@@ -423,14 +428,15 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
       assertNoCrossPlatformConflict(state, { ...item, viewer }, host, '');
       if (directBusy(previous) || ['pushing', 'dispatching', 'running'].includes(state.tasks[id]?.status)) throw new Error('已有动作进行中');
       const resume = previous?.hash === hash && !previous.done;
-      if ((close && !allowedActions.close && !(resume && item.state === 'closed' && allowedActions.reopen)) ||
+      const finishedClose = resume && (canFinishOwnClose(previous, item, allowedActions) || (item.state === 'closed' && allowedActions.reopen));
+      if ((close && !allowedActions.close && !finishedClose) ||
           (mergePr && !allowedActions.mergePr && !(resume && item.merged && allowedActions.workflowRole === 'maintainer'))) throw new Error('没有该动作的权限');
       evidence = resume ? previous.evidence : {};
-      records[id] = { hash, evidence, busy: true, pid: process.pid, mergePr, close, mergeMethod, body };
+      records[id] = { hash, evidence, busy: true, pid: process.pid, mergePr, close, closeOnly, mergeMethod, body };
     });
     const checkpoint = progress => store.update(state => { state.directReplies[id].evidence = progress; });
     try {
-      const response = await gh.postReplyAndClose({ repo, kind, number, body, close, mergePr, mergeMethod, viewer, item, checkpoint, evidence });
+      const response = await gh.postReplyAndClose({ repo, kind, number, body: trimmed, close, closeOnly, mergePr, mergeMethod, viewer, item, checkpoint, evidence });
       const state = store.update(data => {
         Object.assign(data.directReplies[id], { busy: false, done: true });
         delete data.directReplies[id].body;
@@ -453,7 +459,7 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
   return {
     store, ...styleApi(store), confirmDispatch, reportStageResult, triggerPushReply, directReplyAndClose,
     async getBootstrap({ workspacePaths = [], currentProjectId = '' } = {}) {
-      if (currentProjectId && workspacePaths.length) store.rememberAgyProject(workspacePaths, currentProjectId);
+      if (platform === 'agy' && currentProjectId && workspacePaths.length) store.rememberAgyProject(workspacePaths, currentProjectId);
       const auth = await gh.checkGhAuth(true);
       if (!auth.ok || !auth.login) {
         const state = store.load();

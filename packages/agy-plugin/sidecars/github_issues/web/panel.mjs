@@ -759,7 +759,7 @@ export function mountPanel(root, host) {
 
     if (info.pendingDirect) {
       const pending = info.pendingDirect;
-      const actionText = pending.mergePr ? '合并后评论' : pending.close ? '评论后关闭' : '仅评论';
+      const actionText = pending.mergePr ? '合并后评论' : pending.closeOnly ? '直接关闭（不评论）' : pending.close ? '评论后关闭' : '仅评论';
       body.append(el('div', 'pp-notice amber',
         el('div', 'pp-notice-title', `检测到上次未完成的直发操作（${actionText}）`),
         el('pre', 'pp-pre sm', pending.body),
@@ -1009,6 +1009,7 @@ export function mountPanel(root, host) {
       item: { repo: ref.repo, kind: ref.kind, number: ref.number, title: detail.title, state: detail.state, merged: detail.merged, labels: detail.labels },
       workflowRole: allowedActions.workflowRole,
       close: modeSel.value === 'close' || modeSel.value === 'close-only',
+      closeOnly: modeSel.value === 'close-only',
       mergePr: modeSel.value === 'merge',
       template: tplSel.value,
       shortSha: shaInput.value,
@@ -1019,6 +1020,7 @@ export function mountPanel(root, host) {
     const bodyField = field('回复正文', bodyArea);
     const submitBtn = button('发布回复', async () => {
       const isCloseOnly = modeSel.value === 'close-only';
+      if (!isCloseOnly && !bodyArea.value.trim()) throw new Error('请填写回复正文，或选择直接关闭（不评论）');
       if (!await confirmAction(`确认对 ${ref.repo}#${ref.number} 执行「${modeSel.selectedOptions[0].text}」？`, '确认执行', '取消')) return;
       await api('/direct-reply', { ...buildArgs(), body: isCloseOnly ? '' : bodyArea.value });
       draft.request()('');

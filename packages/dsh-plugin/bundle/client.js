@@ -805,7 +805,7 @@ function mountPanel(root, host) {
     const { dialog, body } = modal(`#${ref.number} ${detail.title}`, `${ref.repo} \xB7 ${ref.kind === "pr" ? "Pull Request" : "Issue"}`);
     if (info.pendingDirect) {
       const pending = info.pendingDirect;
-      const actionText = pending.mergePr ? "\u5408\u5E76\u540E\u8BC4\u8BBA" : pending.close ? "\u8BC4\u8BBA\u540E\u5173\u95ED" : "\u4EC5\u8BC4\u8BBA";
+      const actionText = pending.mergePr ? "\u5408\u5E76\u540E\u8BC4\u8BBA" : pending.closeOnly ? "\u76F4\u63A5\u5173\u95ED\uFF08\u4E0D\u8BC4\u8BBA\uFF09" : pending.close ? "\u8BC4\u8BBA\u540E\u5173\u95ED" : "\u4EC5\u8BC4\u8BBA";
       body.append(el(
         "div",
         "pp-notice amber",
@@ -1053,6 +1053,7 @@ function mountPanel(root, host) {
       item: { repo: ref.repo, kind: ref.kind, number: ref.number, title: detail.title, state: detail.state, merged: detail.merged, labels: detail.labels },
       workflowRole: allowedActions.workflowRole,
       close: modeSel.value === "close" || modeSel.value === "close-only",
+      closeOnly: modeSel.value === "close-only",
       mergePr: modeSel.value === "merge",
       template: tplSel.value,
       shortSha: shaInput.value,
@@ -1062,6 +1063,7 @@ function mountPanel(root, host) {
     const bodyField = field("\u56DE\u590D\u6B63\u6587", bodyArea);
     const submitBtn = button("\u53D1\u5E03\u56DE\u590D", async () => {
       const isCloseOnly = modeSel.value === "close-only";
+      if (!isCloseOnly && !bodyArea.value.trim()) throw new Error("\u8BF7\u586B\u5199\u56DE\u590D\u6B63\u6587\uFF0C\u6216\u9009\u62E9\u76F4\u63A5\u5173\u95ED\uFF08\u4E0D\u8BC4\u8BBA\uFF09");
       if (!await confirmAction(`\u786E\u8BA4\u5BF9 ${ref.repo}#${ref.number} \u6267\u884C\u300C${modeSel.selectedOptions[0].text}\u300D\uFF1F`, "\u786E\u8BA4\u6267\u884C", "\u53D6\u6D88")) return;
       await api2("/direct-reply", { ...buildArgs(), body: isCloseOnly ? "" : bodyArea.value });
       draft.request()("");
@@ -1389,39 +1391,33 @@ async function api(path, payload) {
   if (!response.ok || data.error) throw new Error(data.error || response.statusText);
   return data;
 }
-function makeServiceAccessor(ctx) {
+function makeServices(ctx) {
   const bag = {};
+  const listeners = /* @__PURE__ */ new Set();
+  const notify = () => {
+    for (const listener of listeners) listener();
+  };
   for (const name of ["sessions", "remote", "uiWorkspace", "sidebarRight"]) {
-    try {
-      ctx.inject?.([name], (child) => {
-        bag[name] = child[name];
-        child.effect?.(() => () => {
-          if (bag[name] === child[name]) bag[name] = void 0;
-        });
+    ctx.inject([name], (child) => {
+      const service = child[name];
+      bag[name] = service;
+      const unsubscribe = name === "sessions" ? service.list?.subscribe?.(notify) : void 0;
+      child.effect(() => () => {
+        unsubscribe?.();
+        if (bag[name] === service) delete bag[name];
       });
-    } catch {
-    }
+      if (name === "sessions") notify();
+    });
   }
-  return function getService(name) {
-    if (bag[name]) return bag[name];
-    try {
-      const v = ctx?.get?.(name);
-      if (v) return v;
-    } catch {
+  return {
+    getService: (name) => bag[name],
+    watchSessions(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
     }
-    try {
-      const v = ctx?.reflect?.get?.(name, false);
-      if (v) return v;
-    } catch {
-    }
-    try {
-      if (ctx?.[name]) return ctx[name];
-    } catch {
-    }
-    return void 0;
   };
 }
-function createPanelComponent(ctx, getService, main) {
+function createPanelComponent({ getService, watchSessions }, main) {
   return function PatchPier(props = {}) {
     const activeId = props?.sessionId;
     const container = (0, import_react.useRef)(null);
@@ -1436,7 +1432,7 @@ function createPanelComponent(ctx, getService, main) {
         const snapshot = () => getService("sessions")?.list?.getSnapshot?.()?.byId || {};
         const open = (id) => getService("uiWorkspace")?.openSession?.(id);
         const watched = /* @__PURE__ */ new Map();
-        const unsubscribe = getService("sessions")?.list?.subscribe?.(() => {
+        const onSessionsChanged = () => {
           for (const [runId, entry] of watched) {
             const { task, refresh, fail } = entry;
             const row = snapshot()[task.sessionId];
@@ -1455,12 +1451,15 @@ function createPanelComponent(ctx, getService, main) {
               outcome: task.operation === "push" ? "unknown" : "succeeded"
             }).then(refresh).catch(fail);
           }
-        });
-        const sidebarRight = getService("sidebarRight");
-        return mountPanel(root, {
+        };
+        const dispose = mountPanel(root, {
           api,
           open,
-          dock: main && sidebarRight?.openTab ? () => getService("sidebarRight")?.openTab?.(TAB_KIND) : void 0,
+          dock: main ? () => {
+            const sidebar = getService("sidebarRight");
+            if (!sidebar?.openTab) throw new Error("DSH \u53F3\u4FA7\u680F\u6682\u4E0D\u53EF\u7528");
+            return sidebar.openTab(TAB_KIND);
+          } : void 0,
           paths: () => [snapshot()[activeIdRef.current]?.cwd].filter(Boolean),
           observe(tasks, refresh, fail) {
             for (const task of tasks) {
@@ -1486,9 +1485,13 @@ function createPanelComponent(ctx, getService, main) {
             });
             if (response?.ok === false) throw new Error(response.error?.message || "\u6295\u9012\u5931\u8D25");
             return { delivered: true, sessionId };
-          },
-          dispose: () => unsubscribe?.()
+          }
         });
+        const unsubscribe = watchSessions(onSessionsChanged);
+        return () => {
+          unsubscribe();
+          dispose();
+        };
       } catch (err) {
         root.style.padding = "16px";
         root.style.color = "#f87171";
@@ -1500,11 +1503,11 @@ function createPanelComponent(ctx, getService, main) {
 }
 var inject = ["slots"];
 function apply(ctx) {
-  const getService = makeServiceAccessor(ctx);
+  const services = makeServices(ctx);
   const icon = () => /* @__PURE__ */ import_react.default.createElement("svg", { width: "18", height: "18", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round", strokeLinejoin: "round", "aria-label": "PatchPier" }, /* @__PURE__ */ import_react.default.createElement("circle", { cx: "12", cy: "5", r: "2.5" }), /* @__PURE__ */ import_react.default.createElement("line", { x1: "12", y1: "7.5", x2: "12", y2: "20" }), /* @__PURE__ */ import_react.default.createElement("path", { d: "M6 13a6 6 0 0 0 12 0" }), /* @__PURE__ */ import_react.default.createElement("line", { x1: "9", y1: "11", x2: "15", y2: "11" }));
   const title = () => "PatchPier";
   ctx.slots.inject("sidebar.panellist", () => ctx.slots.register({ name: "sidebar.panellist", id: TAB_KIND, order: 22, label: title }, icon));
-  ctx.slots.inject("main", () => ctx.slots.register({ name: "main", key: TAB_KIND }, createPanelComponent(ctx, getService, true)));
+  ctx.slots.inject("main", () => ctx.slots.register({ name: "main", key: TAB_KIND }, createPanelComponent(services, true)));
   ctx.inject(["sidebarRightTabs", "sidebarRight"], (context) => {
     context.effect(() => context.sidebarRightTabs.register({
       id: TAB_ID,
@@ -1514,7 +1517,7 @@ function apply(ctx) {
       keepMounted: true,
       guide: [{ id: TAB_KIND, order: 25, title, description: () => "From issue to shipped.", icon }]
     }));
-    context.effect(() => context.slots.inject("sidebar.right.pane.tab", () => context.slots.register({ name: "sidebar.right.pane.tab", key: TAB_ID }, createPanelComponent(ctx, getService, false))));
+    context.effect(() => context.slots.inject("sidebar.right.pane.tab", () => context.slots.register({ name: "sidebar.right.pane.tab", key: TAB_ID }, createPanelComponent(services, false))));
   });
 }
 

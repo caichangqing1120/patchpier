@@ -8,11 +8,7 @@ function start() {
     paths: () => sidecar?.getWorkspaceUris?.(),
     open: id => sidecar?.ui?.toggleConversation?.(id),
     async api(path, payload) {
-      if (['/bootstrap', '/solve', '/verify', '/push-reply'].includes(path)) {
-        try {
-          const uris = await sidecar?.getWorkspaceUris?.();
-          if (Array.isArray(uris) && uris.length) payload.currentWorkspacePaths = uris;
-        } catch {}
+      if (['/bootstrap', '/solve', '/verify'].includes(path)) {
         if (sidecar?.conversationId && sidecar.agent?.getConversationMetadata) {
           try {
             const { response } = await sidecar.agent.getConversationMetadata(sidecar.conversationId);
@@ -20,7 +16,6 @@ function start() {
             const pid = meta?.projectId || meta?.project_id || '';
             if (pid && !/^github-issues\/github_issues$/i.test(pid)) {
               payload.currentProjectId = pid;
-              if (path === '/push-reply') payload.projectId = pid;
             }
           } catch {}
         }

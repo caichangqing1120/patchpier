@@ -562,34 +562,32 @@ async function listRepoItems({ repo, kind = "issue", filter = "open", perPage = 
   }
   return { repo: slug, kind, filter, viewer, items };
 }
-async function listMineItemsViaSearch({ repos, kind = "issue", viewer, perPage = 40, search = "" }) {
-  const limit = Math.max(10, Math.min(100, Number(perPage) || 40));
+async function listMineItemsViaSearch({ repos, kind, viewer, search }) {
   const repoByLower = new Map(repos.map((r) => [r.toLowerCase(), r]));
   const typeToken = kind === "pr" ? "is:pr" : "is:issue";
   const chunks = [];
   for (let i = 0; i < repos.length; i += 8) chunks.push(repos.slice(i, i + 8));
-  const pagesOut = await Promise.all(chunks.map(async (chunk) => {
+  const results = await Promise.allSettled(chunks.map(async (chunk) => {
     const q = `${chunk.map((r) => `repo:${r}`).join(" ")} ${typeToken} is:open involves:${viewer}`;
-    const res = await runGhJson([
-      "api",
-      "-X",
-      "GET",
-      "search/issues",
-      "-f",
-      `q=${q}`,
-      "-f",
-      "sort=updated",
-      "-f",
-      "order=desc",
-      "-f",
-      `per_page=${limit}`
-    ]);
-    return Array.isArray(res?.items) ? res.items : [];
+    const responses = await pages("-X", "GET", "search/issues", "-f", `q=${q}`, "-f", "sort=updated", "-f", "order=desc", "-f", "per_page=100");
+    if (!responses.length || responses.some((page) => !Array.isArray(page?.items))) throw new Error("GitHub \u641C\u7D22\u54CD\u5E94\u65E0\u6548");
+    const rows = responses.flatMap((page) => page.items);
+    const incomplete = responses.some((page) => page.incomplete_results || page.total_count > rows.length);
+    return { rows, incomplete };
   }));
   const seen = /* @__PURE__ */ new Set();
+  const errors = [];
+  const fallback = [];
   let items = [];
-  for (const list of pagesOut) {
-    for (const raw of list) {
+  for (const [index, result] of results.entries()) {
+    const chunk = chunks[index];
+    if (result.status === "rejected") {
+      fallback.push(...chunk);
+      errors.push({ repo: chunk.join(", "), error: `\u300C\u6211\u7684\u300D\u641C\u7D22\u5931\u8D25\uFF0C\u7ED3\u679C\u4E0D\u5B8C\u6574\uFF0C\u4EC5\u663E\u793A\u6700\u8FD1\u521B\u5EFA\u6216\u6307\u6D3E\u7ED9\u6211\u7684\u6761\u76EE\u3002${result.reason.message}` });
+      continue;
+    }
+    if (result.value.incomplete) errors.push({ repo: chunk.join(", "), error: "GitHub \u641C\u7D22\u7ED3\u679C\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u7F29\u5C0F\u4ED3\u5E93\u8303\u56F4\u6216\u7A0D\u540E\u5237\u65B0" });
+    for (const raw of result.value.rows) {
       const m = String(raw?.repository_url || "").match(/\/repos\/([^/]+\/[^/]+)$/);
       const rawSlug = normalizeRepoSlug(m?.[1] || "");
       const slug = repoByLower.get(rawSlug.toLowerCase()) || rawSlug;
@@ -608,12 +606,7 @@ async function listMineItemsViaSearch({ repos, kind = "issue", viewer, perPage =
       return numStr.includes(needle) || String(item.number) === needle || item.repo.toLowerCase().includes(needle) || item.title.toLowerCase().includes(needle) || item.author.login.toLowerCase().includes(needle) || (item.assignees || []).some((a) => a.login.toLowerCase().includes(needle)) || item.labels.some((l) => l.name.toLowerCase().includes(needle));
     });
   }
-  items.sort((a, b) => {
-    const ta = Date.parse(a.updatedAt || a.createdAt || "") || 0;
-    const tb = Date.parse(b.updatedAt || b.createdAt || "") || 0;
-    return tb - ta;
-  });
-  return items;
+  return { items, errors, fallback };
 }
 async function listMultiRepoItems({ repos = [], kind = "issue", filter = "open", perPage = 40, search = "", viewer }) {
   const uniqueRepos = [...new Set((Array.isArray(repos) ? repos : [repos]).map(normalizeRepoSlug).filter(isValidRepoSlug))];
@@ -621,25 +614,17 @@ async function listMultiRepoItems({ repos = [], kind = "issue", filter = "open",
   if (uniqueRepos.length === 0) {
     return { repos: [], kind, filter, viewer, items: [], errors: [] };
   }
-  if (filter === "mine" && viewer) {
-    try {
-      const items2 = await listMineItemsViaSearch({ repos: uniqueRepos, kind, viewer, perPage: Math.max(40, Number(perPage) || 40), search });
-      return { repos: uniqueRepos, kind, filter, viewer, items: items2, errors: [] };
-    } catch {
-    }
-  }
+  const { items, errors, fallback } = filter === "mine" && viewer ? await listMineItemsViaSearch({ repos: uniqueRepos, kind, viewer, search }) : { items: [], errors: [], fallback: uniqueRepos };
   const perRepoLimit = uniqueRepos.length === 1 ? perPage : Math.max(15, Math.min(40, Math.ceil((Number(perPage) || 40) / Math.min(uniqueRepos.length, 3)) + 10));
   const settled = await Promise.allSettled(
-    uniqueRepos.map((repo) => listRepoItems({ repo, kind, filter, perPage: perRepoLimit, search, viewer }))
+    fallback.map((repo) => listRepoItems({ repo, kind, filter, perPage: perRepoLimit, search, viewer }))
   );
-  const items = [];
-  const errors = [];
   for (let i = 0; i < settled.length; i++) {
     const r = settled[i];
     if (r.status === "fulfilled") {
       items.push(...r.value.items || []);
     } else {
-      errors.push({ repo: uniqueRepos[i], error: r.reason?.message || String(r.reason || "fetch failed") });
+      errors.push({ repo: fallback[i], error: r.reason?.message || String(r.reason || "fetch failed") });
     }
   }
   items.sort((a, b) => {
@@ -729,7 +714,8 @@ async function postReplyAndClose({
   kind = "issue",
   number,
   body,
-  close = true,
+  close = false,
+  closeOnly = false,
   mergePr = false,
   mergeMethod = "squash",
   evidence = {},
@@ -740,12 +726,11 @@ async function postReplyAndClose({
 }) {
   const slug = normalizeRepoSlug(repo);
   const num = Number(number);
-  const text = String(body || "").trim();
-  const closeOnly = close && !mergePr && !text;
+  const text = body ?? "";
   if (!isValidRepoSlug(slug) || !Number.isInteger(num) || num <= 0) {
     throw new Error(`Invalid item reference: ${repo}#${number}`);
   }
-  if (!text && !closeOnly) {
+  if (!text && !(closeOnly === true && close === true && !mergePr)) {
     throw new Error("Reply body cannot be empty");
   }
   const save = (patch) => {
@@ -1528,6 +1513,9 @@ function directBusy(record) {
     return error.code !== "ESRCH";
   }
 }
+function canFinishOwnClose(record, item, actions) {
+  return actions.ownItem && item.state === "closed" && record.close && !record.mergePr && (record.closeOnly === true || !!record.evidence?.commentUrl);
+}
 function sameTarget(entry, target, targetHost) {
   return entry && (entry.host || "github.com") === targetHost && (entry.viewer || "").toLowerCase() === (target.viewer || "").toLowerCase() && (entry.repo || "").toLowerCase() === (target.repo || "").toLowerCase() && entry.kind === target.kind && Number(entry.number) === Number(target.number);
 }
@@ -1596,7 +1584,7 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
     const suggestedTemplate = templateFor(item, input.template);
     const workflowRole = allowedActions.workflowRole;
     const direct = state.directReplies?.[key({ repo, kind, number, viewer })];
-    const pendingDirect = direct && !direct.done && !directBusy(direct) && (workflowRole === "maintainer" || allowedActions.close) ? { mergePr: direct.mergePr, close: direct.close, body: direct.body, mergeMethod: direct.mergeMethod } : null;
+    const pendingDirect = direct && !direct.done && !directBusy(direct) && (workflowRole === "maintainer" || allowedActions.close || canFinishOwnClose(direct, item, allowedActions)) ? { mergePr: direct.mergePr, close: direct.close, closeOnly: direct.closeOnly === true, body: direct.body, mergeMethod: direct.mergeMethod } : null;
     const replyDraft = buildMottyReplyDraft({ ...input, style, item, workflowRole, shortSha: matchedSha, targetVersion, template: suggestedTemplate });
     return {
       ...config(state),
@@ -1657,22 +1645,23 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
     const prompt = buildSolvePrompt({ ...data, operation, guides });
     return { ...data, prompt, title: `${operation === "verify" ? "\u6838\u67E5 " : ""}#${detail.number} ${detail.title}`.slice(0, 100) };
   }
-  async function confirmDispatch(input) {
+  async function confirmDispatch(input, projectId) {
     const viewer = await identity(input);
     return change(input, viewer, (task) => {
       if (typeof input.delivered !== "boolean") throw new Error("\u7F3A\u5C11\u6295\u9012\u7ED3\u679C");
       if (task.delivered !== void 0 && task.delivered !== input.delivered) throw new Error("\u6295\u9012\u56DE\u6267\u51B2\u7A81");
       if (input.delivered && input.sessionId) task.sessionId = input.sessionId;
+      if (projectId) task.projectId = projectId;
       if (task.outcome || !["dispatching", "pushing"].includes(task.status)) return;
       task.delivered = input.delivered;
       if (input.delivered) task.status = task.operation === "push" ? "pushing" : "running";
       else Object.assign(task, { status: "failed", lastError: input.error || "\u6295\u9012\u5931\u8D25" });
     });
   }
-  async function deliver(task, prepared, projectId, context = {}) {
+  async function deliver(task, prepared) {
     const push = task.operation === "push";
     const hook = push ? hostHooks.sendSessionMessage : hostHooks.startSolveSession;
-    const payload = { ...prepared, task, sessionId: task.sessionId, cwd: task.localPath, projectId, ...context };
+    const payload = { ...prepared, task, sessionId: task.sessionId, cwd: task.localPath };
     if (!hook) return { ...payload, ok: true, clientManaged: true };
     let response;
     try {
@@ -1683,7 +1672,7 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
       throw error;
     }
     const sessionId = task.sessionId || response.sessionId;
-    const ack = await confirmDispatch({ ...task, delivered: true, sessionId });
+    const ack = await confirmDispatch({ ...task, delivered: true, sessionId }, response.projectId);
     return { ...payload, ...ack, sessionId, clientManaged: false };
   }
   async function start(input, operation) {
@@ -1727,13 +1716,9 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
       if (!previous?.historical && (["dispatching", "running", "pushing"].includes(previous?.status) || previous?.operation === "push" && ["unknown", "pr_submitted"].includes(previous.status))) throw new Error("\u4EFB\u52A1\u6B63\u5728\u6267\u884C\u6216\u9700\u8981\u6838\u67E5\u8FDC\u7AEF");
       state.tasks[id] = task;
     });
-    if (input.currentProjectId && input.currentWorkspacePaths?.length) {
-      store.rememberAgyProject(input.currentWorkspacePaths, input.currentProjectId);
-    }
-    return deliver(task, { ...prepared, prompt: prepared.prompt + callback(task) }, input.projectId, {
-      currentProjectId: input.currentProjectId || "",
-      currentWorkspacePaths: input.currentWorkspacePaths || input.workspacePaths || []
-    });
+    const paths = input.currentWorkspacePaths || input.workspacePaths;
+    if (platform === "agy" && input.currentProjectId && paths?.length) store.rememberAgyProject(paths, input.currentProjectId);
+    return deliver(task, { ...prepared, prompt: prepared.prompt + callback(task), currentProjectId: input.currentProjectId });
   }
   async function reportStageResult(input) {
     const viewer = await identity(input);
@@ -1778,9 +1763,11 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
     const retry = input.retry === true;
     const { item, allowedActions, repoMeta } = await inspect(input, false);
     if (!allowedActions[retry ? "retry" : "push"]) throw new Error("\u672A\u83B7\u63A8\u9001\u6388\u6743\u6216\u4EFB\u52A1\u4E0D\u5728\u5F85\u5BA1\u9605\u72B6\u6001");
+    let projectId;
     if (hostHooks.resolveSessionStates) {
       const live = (await hostHooks.resolveSessionStates([task]))[task.sessionId];
       if (!live || live.exists === false || ["error", "missing"].includes(live.state)) throw new Error("\u65E0\u6CD5\u786E\u8BA4\u539F\u4F1A\u8BDD");
+      projectId = live.projectId;
     }
     const binding = await detectRepoFromPath(state.localPaths[repo], viewer);
     if (!binding || JSON.stringify(binding) !== JSON.stringify(task.binding)) throw new Error("\u5DE5\u4F5C\u76EE\u5F55\u6216\u8FDC\u7AEF\u5DF2\u53D8\u66F4");
@@ -1847,7 +1834,7 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
         signature: void 0
       });
     }).task;
-    return deliver(claimed, { ...ref, message: message + callback(claimed) }, input.projectId);
+    return deliver(claimed, { ...ref, message: message + callback(claimed), projectId });
   }
   async function syncTaskStates(repos, kind, viewer, listedItems = []) {
     const tasks = store.getTasksForRepos(platform, repos, kind, viewer, host);
@@ -1888,11 +1875,10 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
     return tasks;
   }
   async function directReplyAndClose(input) {
-    const { body = "", close = true, mergePr = false, mergeMethod = "squash" } = input;
-    const trimmed = String(body || "").trim();
-    const closeOnly = close === true && mergePr === false && !trimmed;
-    if (!closeOnly && findUnfilledPlaceholders(body).length) throw new Error("\u56DE\u590D\u4ECD\u5305\u542B\u672A\u586B\u5199\u7684\u6A21\u677F\u5360\u4F4D\u7B26");
-    if (!trimmed && !closeOnly || typeof close !== "boolean" || typeof mergePr !== "boolean" || close && mergePr || !["merge", "squash", "rebase"].includes(mergeMethod)) throw new Error("\u56DE\u590D\u5185\u5BB9\u6216\u52A8\u4F5C\u7EC4\u5408\u65E0\u6548");
+    const { body = "", close = false, closeOnly = false, mergePr = false, mergeMethod = "squash" } = input;
+    if (typeof body !== "string" || typeof close !== "boolean" || typeof closeOnly !== "boolean" || typeof mergePr !== "boolean" || close && mergePr || (closeOnly ? !close || body.trim() : !body.trim()) || !["merge", "squash", "rebase"].includes(mergeMethod)) throw new Error("\u56DE\u590D\u5185\u5BB9\u6216\u52A8\u4F5C\u7EC4\u5408\u65E0\u6548");
+    const trimmed = body.trim();
+    if (findUnfilledPlaceholders(trimmed).length) throw new Error("\u56DE\u590D\u4ECD\u5305\u542B\u672A\u586B\u5199\u7684\u6A21\u677F\u5360\u4F4D\u7B26");
     const { item, allowedActions, viewer, repo, kind, number } = await inspect(input, false);
     const id = key({ ...item, viewer });
     const hash = createHash("sha256").update(JSON.stringify([trimmed, close, mergePr, mergeMethod])).digest("hex");
@@ -1903,15 +1889,16 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
       assertNoCrossPlatformConflict(state, { ...item, viewer }, host, "");
       if (directBusy(previous) || ["pushing", "dispatching", "running"].includes(state.tasks[id]?.status)) throw new Error("\u5DF2\u6709\u52A8\u4F5C\u8FDB\u884C\u4E2D");
       const resume = previous?.hash === hash && !previous.done;
-      if (close && !allowedActions.close && !(resume && item.state === "closed" && allowedActions.reopen) || mergePr && !allowedActions.mergePr && !(resume && item.merged && allowedActions.workflowRole === "maintainer")) throw new Error("\u6CA1\u6709\u8BE5\u52A8\u4F5C\u7684\u6743\u9650");
+      const finishedClose = resume && (canFinishOwnClose(previous, item, allowedActions) || item.state === "closed" && allowedActions.reopen);
+      if (close && !allowedActions.close && !finishedClose || mergePr && !allowedActions.mergePr && !(resume && item.merged && allowedActions.workflowRole === "maintainer")) throw new Error("\u6CA1\u6709\u8BE5\u52A8\u4F5C\u7684\u6743\u9650");
       evidence = resume ? previous.evidence : {};
-      records[id] = { hash, evidence, busy: true, pid: process.pid, mergePr, close, mergeMethod, body };
+      records[id] = { hash, evidence, busy: true, pid: process.pid, mergePr, close, closeOnly, mergeMethod, body };
     });
     const checkpoint = (progress) => store.update((state) => {
       state.directReplies[id].evidence = progress;
     });
     try {
-      const response = await postReplyAndClose({ repo, kind, number, body, close, mergePr, mergeMethod, viewer, item, checkpoint, evidence });
+      const response = await postReplyAndClose({ repo, kind, number, body: trimmed, close, closeOnly, mergePr, mergeMethod, viewer, item, checkpoint, evidence });
       const state = store.update((data) => {
         Object.assign(data.directReplies[id], { busy: false, done: true });
         delete data.directReplies[id].body;
@@ -1947,7 +1934,7 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
     triggerPushReply,
     directReplyAndClose,
     async getBootstrap({ workspacePaths = [], currentProjectId = "" } = {}) {
-      if (currentProjectId && workspacePaths.length) store.rememberAgyProject(workspacePaths, currentProjectId);
+      if (platform === "agy" && currentProjectId && workspacePaths.length) store.rememberAgyProject(workspacePaths, currentProjectId);
       const auth = await checkGhAuth(true);
       if (!auth.ok || !auth.login) {
         const state2 = store.load();

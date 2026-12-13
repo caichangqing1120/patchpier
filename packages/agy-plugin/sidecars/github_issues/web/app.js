@@ -763,7 +763,7 @@
       const { dialog, body } = modal(`#${ref.number} ${detail.title}`, `${ref.repo} \xB7 ${ref.kind === "pr" ? "Pull Request" : "Issue"}`);
       if (info.pendingDirect) {
         const pending = info.pendingDirect;
-        const actionText = pending.mergePr ? "\u5408\u5E76\u540E\u8BC4\u8BBA" : pending.close ? "\u8BC4\u8BBA\u540E\u5173\u95ED" : "\u4EC5\u8BC4\u8BBA";
+        const actionText = pending.mergePr ? "\u5408\u5E76\u540E\u8BC4\u8BBA" : pending.closeOnly ? "\u76F4\u63A5\u5173\u95ED\uFF08\u4E0D\u8BC4\u8BBA\uFF09" : pending.close ? "\u8BC4\u8BBA\u540E\u5173\u95ED" : "\u4EC5\u8BC4\u8BBA";
         body.append(el(
           "div",
           "pp-notice amber",
@@ -1011,6 +1011,7 @@
         item: { repo: ref.repo, kind: ref.kind, number: ref.number, title: detail.title, state: detail.state, merged: detail.merged, labels: detail.labels },
         workflowRole: allowedActions.workflowRole,
         close: modeSel.value === "close" || modeSel.value === "close-only",
+        closeOnly: modeSel.value === "close-only",
         mergePr: modeSel.value === "merge",
         template: tplSel.value,
         shortSha: shaInput.value,
@@ -1020,6 +1021,7 @@
       const bodyField = field("\u56DE\u590D\u6B63\u6587", bodyArea);
       const submitBtn = button("\u53D1\u5E03\u56DE\u590D", async () => {
         const isCloseOnly = modeSel.value === "close-only";
+        if (!isCloseOnly && !bodyArea.value.trim()) throw new Error("\u8BF7\u586B\u5199\u56DE\u590D\u6B63\u6587\uFF0C\u6216\u9009\u62E9\u76F4\u63A5\u5173\u95ED\uFF08\u4E0D\u8BC4\u8BBA\uFF09");
         if (!await confirmAction(`\u786E\u8BA4\u5BF9 ${ref.repo}#${ref.number} \u6267\u884C\u300C${modeSel.selectedOptions[0].text}\u300D\uFF1F`, "\u786E\u8BA4\u6267\u884C", "\u53D6\u6D88")) return;
         await api("/direct-reply", { ...buildArgs(), body: isCloseOnly ? "" : bodyArea.value });
         draft.request()("");
@@ -1334,12 +1336,7 @@ ${task.statusShort || "\u5DE5\u4F5C\u533A\u5E72\u51C0"}`));
       paths: () => sidecar?.getWorkspaceUris?.(),
       open: (id) => sidecar?.ui?.toggleConversation?.(id),
       async api(path, payload) {
-        if (["/bootstrap", "/solve", "/verify", "/push-reply"].includes(path)) {
-          try {
-            const uris = await sidecar?.getWorkspaceUris?.();
-            if (Array.isArray(uris) && uris.length) payload.currentWorkspacePaths = uris;
-          } catch {
-          }
+        if (["/bootstrap", "/solve", "/verify"].includes(path)) {
           if (sidecar?.conversationId && sidecar.agent?.getConversationMetadata) {
             try {
               const { response: response2 } = await sidecar.agent.getConversationMetadata(sidecar.conversationId);
@@ -1347,7 +1344,6 @@ ${task.statusShort || "\u5DE5\u4F5C\u533A\u5E72\u51C0"}`));
               const pid = meta?.projectId || meta?.project_id || "";
               if (pid && !/^github-issues\/github_issues$/i.test(pid)) {
                 payload.currentProjectId = pid;
-                if (path === "/push-reply") payload.projectId = pid;
               }
             } catch {
             }

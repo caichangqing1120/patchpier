@@ -578,31 +578,34 @@ export async function listRepoItems({ repo, kind = 'issue', filter = 'open', per
   return { repo: slug, kind, filter, viewer, items };
 }
 
-async function listMineItemsViaSearch({ repos, kind = 'issue', viewer, perPage = 40, search = '' }) {
-  const limit = Math.max(10, Math.min(100, Number(perPage) || 40));
+async function listMineItemsViaSearch({ repos, kind, viewer, search }) {
   const repoByLower = new Map(repos.map((r) => [r.toLowerCase(), r]));
   const typeToken = kind === 'pr' ? 'is:pr' : 'is:issue';
   const chunks = [];
   for (let i = 0; i < repos.length; i += 8) chunks.push(repos.slice(i, i + 8));
 
-  const pagesOut = await Promise.all(chunks.map(async (chunk) => {
+  const results = await Promise.allSettled(chunks.map(async (chunk) => {
     const q = `${chunk.map((r) => `repo:${r}`).join(' ')} ${typeToken} is:open involves:${viewer}`;
-    const res = await runGhJson([
-      'api',
-      '-X', 'GET',
-      'search/issues',
-      '-f', `q=${q}`,
-      '-f', 'sort=updated',
-      '-f', 'order=desc',
-      '-f', `per_page=${limit}`,
-    ]);
-    return Array.isArray(res?.items) ? res.items : [];
+    const responses = await pages('-X', 'GET', 'search/issues', '-f', `q=${q}`, '-f', 'sort=updated', '-f', 'order=desc', '-f', 'per_page=100');
+    if (!responses.length || responses.some(page => !Array.isArray(page?.items))) throw new Error('GitHub 搜索响应无效');
+    const rows = responses.flatMap(page => page.items);
+    const incomplete = responses.some(page => page.incomplete_results || page.total_count > rows.length);
+    return { rows, incomplete };
   }));
 
   const seen = new Set();
+  const errors = [];
+  const fallback = [];
   let items = [];
-  for (const list of pagesOut) {
-    for (const raw of list) {
+  for (const [index, result] of results.entries()) {
+    const chunk = chunks[index];
+    if (result.status === 'rejected') {
+      fallback.push(...chunk);
+      errors.push({ repo: chunk.join(', '), error: `「我的」搜索失败，结果不完整，仅显示最近创建或指派给我的条目。${result.reason.message}` });
+      continue;
+    }
+    if (result.value.incomplete) errors.push({ repo: chunk.join(', '), error: 'GitHub 搜索结果不完整，请缩小仓库范围或稍后刷新' });
+    for (const raw of result.value.rows) {
       const m = String(raw?.repository_url || '').match(/\/repos\/([^/]+\/[^/]+)$/);
       const rawSlug = normalizeRepoSlug(m?.[1] || '');
       const slug = repoByLower.get(rawSlug.toLowerCase()) || rawSlug;
@@ -631,13 +634,7 @@ async function listMineItemsViaSearch({ repos, kind = 'issue', viewer, perPage =
     });
   }
 
-  items.sort((a, b) => {
-    const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;
-    const tb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
-    return tb - ta;
-  });
-
-  return items;
+  return { items, errors, fallback };
 }
 
 export async function listMultiRepoItems({ repos = [], kind = 'issue', filter = 'open', perPage = 40, search = '', viewer }) {
@@ -647,28 +644,21 @@ export async function listMultiRepoItems({ repos = [], kind = 'issue', filter = 
     return { repos: [], kind, filter, viewer, items: [], errors: [] };
   }
 
-  if (filter === 'mine' && viewer) {
-    try {
-      const items = await listMineItemsViaSearch({ repos: uniqueRepos, kind, viewer, perPage: Math.max(40, Number(perPage) || 40), search });
-      return { repos: uniqueRepos, kind, filter, viewer, items, errors: [] };
-    } catch {
-      // Fall back to per-repo REST listing when GitHub search API is unavailable or rate-limited
-    }
-  }
+  const { items, errors, fallback } = filter === 'mine' && viewer
+    ? await listMineItemsViaSearch({ repos: uniqueRepos, kind, viewer, search })
+    : { items: [], errors: [], fallback: uniqueRepos };
 
   const perRepoLimit = uniqueRepos.length === 1 ? perPage : Math.max(15, Math.min(40, Math.ceil((Number(perPage) || 40) / Math.min(uniqueRepos.length, 3)) + 10));
   const settled = await Promise.allSettled(
-    uniqueRepos.map((repo) => listRepoItems({ repo, kind, filter, perPage: perRepoLimit, search, viewer }))
+    fallback.map((repo) => listRepoItems({ repo, kind, filter, perPage: perRepoLimit, search, viewer }))
   );
 
-  const items = [];
-  const errors = [];
   for (let i = 0; i < settled.length; i++) {
     const r = settled[i];
     if (r.status === 'fulfilled') {
       items.push(...(r.value.items || []));
     } else {
-      errors.push({ repo: uniqueRepos[i], error: r.reason?.message || String(r.reason || 'fetch failed') });
+      errors.push({ repo: fallback[i], error: r.reason?.message || String(r.reason || 'fetch failed') });
     }
   }
 
@@ -758,7 +748,8 @@ export async function postReplyAndClose({
   kind = 'issue',
   number,
   body,
-  close = true,
+  close = false,
+  closeOnly = false,
   mergePr = false,
   mergeMethod = 'squash',
   evidence = {},
@@ -768,12 +759,11 @@ export async function postReplyAndClose({
 }) {
   const slug = normalizeRepoSlug(repo);
   const num = Number(number);
-  const text = String(body || '').trim();
-  const closeOnly = close && !mergePr && !text;
+  const text = body ?? '';
   if (!isValidRepoSlug(slug) || !Number.isInteger(num) || num <= 0) {
     throw new Error(`Invalid item reference: ${repo}#${number}`);
   }
-  if (!text && !closeOnly) {
+  if (!text && !(closeOnly === true && close === true && !mergePr)) {
     throw new Error('Reply body cannot be empty');
   }
 
