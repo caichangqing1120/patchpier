@@ -967,3 +967,38 @@ test('PluginStateStore remembers and resolves Antigravity projects by localPath 
   assert.equal(store.resolveAgyProject('/tmp/workspace/viva/sub/pkg'), 'proj-viva-1');
   assert.equal(store.resolveAgyProject('/tmp/workspace/other'), '');
 });
+
+test('filter=mine queries GitHub search/issues with involves:viewer across repos and falls back cleanly', async (context) => {
+  const { api, set, repo } = setup(context);
+  set({
+    'repos/a/b': { ...repo, permissions: { push: false } },
+    'search/issues': {
+      items: [
+        {
+          number: 471,
+          title: 'Claimed upstream issue',
+          state: 'open',
+          html_url: 'https://github.com/a/b/issues/471',
+          repository_url: 'https://api.github.com/repos/a/b',
+          user: { login: 'someone-else' },
+          assignees: [{ login: 'tester' }],
+          labels: [],
+          comments: 2,
+          created_at: '2026-12-01T00:00:00Z',
+          updated_at: '2026-12-02T00:00:00Z',
+          body: 'claimed',
+        },
+      ],
+    },
+  });
+  const mine = await api.listItems({ repos: ['a/b'], kind: 'issue', filter: 'mine' });
+  assert.equal(mine.items.length, 1);
+  assert.equal(mine.items[0].number, 471);
+  assert.equal(mine.items[0].assignees[0].login, 'tester');
+  assert.equal(mine.items[0].allowedActions.solve, true);
+
+  // Fallback to REST when search/issues fails
+  set({ 'search/issues': { error: 'HTTP 403 rate limit' } });
+  const fallback = await api.listItems({ repos: ['a/b'], kind: 'issue', filter: 'mine' });
+  assert.equal(Array.isArray(fallback.items), true);
+});

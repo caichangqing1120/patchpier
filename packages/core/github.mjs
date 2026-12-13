@@ -569,6 +569,7 @@ export async function listRepoItems({ repo, kind = 'issue', filter = 'open', per
         item.repo.toLowerCase().includes(needle) ||
         item.title.toLowerCase().includes(needle) ||
         item.author.login.toLowerCase().includes(needle) ||
+        (item.assignees || []).some((a) => a.login.toLowerCase().includes(needle)) ||
         item.labels.some((l) => l.name.toLowerCase().includes(needle))
       );
     });
@@ -577,11 +578,82 @@ export async function listRepoItems({ repo, kind = 'issue', filter = 'open', per
   return { repo: slug, kind, filter, viewer, items };
 }
 
+async function listMineItemsViaSearch({ repos, kind = 'issue', viewer, perPage = 40, search = '' }) {
+  const limit = Math.max(10, Math.min(100, Number(perPage) || 40));
+  const repoByLower = new Map(repos.map((r) => [r.toLowerCase(), r]));
+  const typeToken = kind === 'pr' ? 'is:pr' : 'is:issue';
+  const chunks = [];
+  for (let i = 0; i < repos.length; i += 8) chunks.push(repos.slice(i, i + 8));
+
+  const pagesOut = await Promise.all(chunks.map(async (chunk) => {
+    const q = `${chunk.map((r) => `repo:${r}`).join(' ')} ${typeToken} is:open involves:${viewer}`;
+    const res = await runGhJson([
+      'api',
+      '-X', 'GET',
+      'search/issues',
+      '-f', `q=${q}`,
+      '-f', 'sort=updated',
+      '-f', 'order=desc',
+      '-f', `per_page=${limit}`,
+    ]);
+    return Array.isArray(res?.items) ? res.items : [];
+  }));
+
+  const seen = new Set();
+  let items = [];
+  for (const list of pagesOut) {
+    for (const raw of list) {
+      const m = String(raw?.repository_url || '').match(/\/repos\/([^/]+\/[^/]+)$/);
+      const rawSlug = normalizeRepoSlug(m?.[1] || '');
+      const slug = repoByLower.get(rawSlug.toLowerCase()) || rawSlug;
+      if (!slug || !repoByLower.has(slug.toLowerCase())) continue;
+      const mapped = kind === 'pr' ? mapPrItem(raw, slug) : mapIssueItem(raw, slug);
+      const key = `${mapped.repo.toLowerCase()}#${mapped.number}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push(mapped);
+    }
+  }
+
+  const needle = String(search || '').trim().toLowerCase();
+  if (needle) {
+    items = items.filter((item) => {
+      const numStr = `#${item.number}`;
+      return (
+        numStr.includes(needle) ||
+        String(item.number) === needle ||
+        item.repo.toLowerCase().includes(needle) ||
+        item.title.toLowerCase().includes(needle) ||
+        item.author.login.toLowerCase().includes(needle) ||
+        (item.assignees || []).some((a) => a.login.toLowerCase().includes(needle)) ||
+        item.labels.some((l) => l.name.toLowerCase().includes(needle))
+      );
+    });
+  }
+
+  items.sort((a, b) => {
+    const ta = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+    const tb = Date.parse(b.updatedAt || b.createdAt || '') || 0;
+    return tb - ta;
+  });
+
+  return items;
+}
+
 export async function listMultiRepoItems({ repos = [], kind = 'issue', filter = 'open', perPage = 40, search = '', viewer }) {
   const uniqueRepos = [...new Set((Array.isArray(repos) ? repos : [repos]).map(normalizeRepoSlug).filter(isValidRepoSlug))];
   viewer ||= await getViewerLogin();
   if (uniqueRepos.length === 0) {
     return { repos: [], kind, filter, viewer, items: [], errors: [] };
+  }
+
+  if (filter === 'mine' && viewer) {
+    try {
+      const items = await listMineItemsViaSearch({ repos: uniqueRepos, kind, viewer, perPage: Math.max(40, Number(perPage) || 40), search });
+      return { repos: uniqueRepos, kind, filter, viewer, items, errors: [] };
+    } catch {
+      // Fall back to per-repo REST listing when GitHub search API is unavailable or rate-limited
+    }
   }
 
   const perRepoLimit = uniqueRepos.length === 1 ? perPage : Math.max(15, Math.min(40, Math.ceil((Number(perPage) || 40) / Math.min(uniqueRepos.length, 3)) + 10));

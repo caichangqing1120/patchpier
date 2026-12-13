@@ -1103,8 +1103,10 @@ export function mountPanel(root, host) {
     const ref = { repo, number, kind: itemKind, viewer: data.viewer, taskId: task?.taskId, runId: task?.runId };
     const role = actions.workflowRole;
 
+    const isAssignedToMe = !!data.viewer && (item.assignees || []).some(a => (a.login || '').toLowerCase() === data.viewer.toLowerCase());
     const badges = el('div', 'pp-badge-row',
       role !== 'maintainer' ? el('span', `pp-badge role-${role}`, role === 'reviewer' ? '审阅' : role === 'author' ? '我的 PR' : '贡献') : null,
+      isAssignedToMe && itemKind === 'issue' ? el('span', 'pp-badge green', '我已认领') : null,
       actions.assignedToOthers ? el('span', 'pp-badge muted', '他人已指派') : null,
       renderStatusBadge(task, item)
     );
@@ -1197,6 +1199,7 @@ export function mountPanel(root, host) {
       const numStr = `#${item.number}`;
       return numStr.includes(q) || String(item.number) === q || item.repo.toLowerCase().includes(q) ||
         item.title.toLowerCase().includes(q) || (item.author?.login || '').toLowerCase().includes(q) ||
+        (item.assignees || []).some(a => (a.login || '').toLowerCase().includes(q)) ||
         (item.labels || []).some(l => (l.name || '').toLowerCase().includes(q));
     }) : (items || []);
     list.replaceChildren(...visible.map(card));

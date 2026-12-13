@@ -1098,10 +1098,12 @@
       const task = data.tasks?.[`${repo}#${number}`];
       const ref = { repo, number, kind: itemKind, viewer: data.viewer, taskId: task?.taskId, runId: task?.runId };
       const role = actions.workflowRole;
+      const isAssignedToMe = !!data.viewer && (item.assignees || []).some((a) => (a.login || "").toLowerCase() === data.viewer.toLowerCase());
       const badges = el(
         "div",
         "pp-badge-row",
         role !== "maintainer" ? el("span", `pp-badge role-${role}`, role === "reviewer" ? "\u5BA1\u9605" : role === "author" ? "\u6211\u7684 PR" : "\u8D21\u732E") : null,
+        isAssignedToMe && itemKind === "issue" ? el("span", "pp-badge green", "\u6211\u5DF2\u8BA4\u9886") : null,
         actions.assignedToOthers ? el("span", "pp-badge muted", "\u4ED6\u4EBA\u5DF2\u6307\u6D3E") : null,
         renderStatusBadge(task, item)
       );
@@ -1198,7 +1200,7 @@ ${task.statusShort || "\u5DE5\u4F5C\u533A\u5E72\u51C0"}`));
       const q = search.value.trim().toLowerCase();
       const visible = q ? (items || []).filter((item) => {
         const numStr = `#${item.number}`;
-        return numStr.includes(q) || String(item.number) === q || item.repo.toLowerCase().includes(q) || item.title.toLowerCase().includes(q) || (item.author?.login || "").toLowerCase().includes(q) || (item.labels || []).some((l) => (l.name || "").toLowerCase().includes(q));
+        return numStr.includes(q) || String(item.number) === q || item.repo.toLowerCase().includes(q) || item.title.toLowerCase().includes(q) || (item.author?.login || "").toLowerCase().includes(q) || (item.assignees || []).some((a) => (a.login || "").toLowerCase().includes(q)) || (item.labels || []).some((l) => (l.name || "").toLowerCase().includes(q));
       }) : items || [];
       list.replaceChildren(...visible.map(card));
       if (!visible.length) {
