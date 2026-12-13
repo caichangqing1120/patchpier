@@ -583,7 +583,25 @@ export async function listRepoItems({ repo, kind = 'issue', filter = 'open', per
   return { repo: slug, kind, filter, viewer, items };
 }
 
+const listItemsCache = new Map();
+let searchRateLimitUntil = 0;
+
+export function clearListCache() {
+  listItemsCache.clear();
+}
+
+function isRateLimitError(error) {
+  return /API rate limit exceeded|secondary rate limit|rate limit/i.test(String(error?.message || error || ''));
+}
+
 async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage = 40 }) {
+  if (searchRateLimitUntil > Date.now() && !process.env.MOCK_HOME) {
+    return {
+      items: [],
+      errors: [{ repo: repos.join(', '), error: 'GitHub Search API 频率受限冷却中，已自动降级为最近条目过滤，请 1 分钟后重试' }],
+      fallback: repos,
+    };
+  }
   const repoByLower = new Map(repos.map((r) => [r.toLowerCase(), r]));
   const typeToken = kind === 'pr' ? 'is:pr' : 'is:issue';
   const chunks = [];
@@ -622,6 +640,7 @@ async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage
   for (const [index, result] of results.entries()) {
     const chunk = chunks[index];
     if (result.status === 'rejected') {
+      if (isRateLimitError(result.reason)) searchRateLimitUntil = Date.now() + 65_000;
       fallback.push(...chunk);
       errors.push({ repo: chunk.join(', '), error: `${label}搜索失败，结果不完整，已降级为最近条目过滤。${result.reason.message}` });
       continue;
@@ -660,11 +679,20 @@ async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage
   return { items, errors, fallback };
 }
 
-export async function listMultiRepoItems({ repos = [], kind = 'issue', filter = 'open', perPage = 40, search = '', viewer }) {
+export async function listMultiRepoItems({ repos = [], kind = 'issue', filter = 'open', perPage = 40, search = '', viewer, force = false, cacheTtlMs }) {
   const uniqueRepos = [...new Set((Array.isArray(repos) ? repos : [repos]).map(normalizeRepoSlug).filter(isValidRepoSlug))];
   viewer ||= await getViewerLogin();
   if (uniqueRepos.length === 0) {
     return { repos: [], kind, filter, viewer, items: [], errors: [] };
+  }
+
+  const ttl = cacheTtlMs ?? (process.env.MOCK_HOME ? 0 : 25_000);
+  const cacheKey = `${host}:${viewer}:${kind}:${filter}:${perPage}:${String(search || '').trim()}:${uniqueRepos.join(',')}`;
+  if (!force && ttl > 0) {
+    const hit = listItemsCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return { ...hit.value, items: hit.value.items.map(it => ({ ...it })), errors: [...hit.value.errors] };
+    }
   }
 
   const useSearch = (filter === 'mine' && viewer) || (filter === 'unclaimed' && kind === 'issue');
@@ -692,7 +720,37 @@ export async function listMultiRepoItems({ repos = [], kind = 'issue', filter = 
     return tb - ta;
   });
 
-  return { repos: uniqueRepos, kind, filter, viewer, items, errors };
+  const out = { repos: uniqueRepos, kind, filter, viewer, items, errors };
+  if (ttl > 0 && errors.length === 0) {
+    listItemsCache.set(cacheKey, { value: out, expiresAt: Date.now() + ttl });
+    if (listItemsCache.size > 40) listItemsCache.delete(listItemsCache.keys().next().value);
+  }
+  return out;
+}
+
+export async function getPrSummary({ repo, number }) {
+  const slug = normalizeRepoSlug(repo);
+  const num = Number(number);
+  if (!isValidRepoSlug(slug) || !Number.isInteger(num) || num <= 0) {
+    throw new Error(`Invalid PR reference: ${repo}#${number}`);
+  }
+  const warnings = [];
+  const [prRaw, reviews] = await Promise.all([
+    runGhJson(['api', `repos/${slug}/pulls/${num}`]),
+    pages(`repos/${slug}/pulls/${num}/reviews?per_page=100`).catch(error => {
+      warnings.push(`pulls/${num}/reviews 读取不全：${error.message}`);
+      return [];
+    }),
+  ]);
+  const item = mapPrItem(prRaw, slug);
+  const decisions = new Map();
+  for (const review of reviews) if (['CHANGES_REQUESTED', 'APPROVED', 'DISMISSED'].includes(review.state)) decisions.set(review.user?.login, review.state);
+  return {
+    ...item,
+    warnings,
+    reviews,
+    reviewDecision: [...decisions.values()].includes('CHANGES_REQUESTED') ? 'CHANGES_REQUESTED' : [...decisions.values()].includes('APPROVED') ? 'APPROVED' : '',
+  };
 }
 
 export async function getItem({ repo, kind = 'issue', number }) {

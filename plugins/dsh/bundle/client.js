@@ -1268,21 +1268,37 @@ ${task.statusShort || "\u5DE5\u4F5C\u533A\u5E72\u51C0"}`));
       list.append(el("div", "pp-empty", data.selectedRepos?.length ? "\u5F53\u524D\u7B5B\u9009\u4E0B\u6CA1\u6709\u5339\u914D\u7684\u6761\u76EE" : "\u70B9\u51FB\u4E0A\u65B9\u300C\u9009\u62E9\u4ED3\u5E93\u300D\u52FE\u9009\u6216\u6DFB\u52A0 GitHub \u4ED3\u5E93"));
     }
   }
-  async function refresh() {
+  let refreshInFlight = false;
+  let pollBackoffUntil = 0;
+  async function refresh({ force = false } = {}) {
     const ticket = ++generation;
-    const result = await api2("/items", { repos: data.selectedRepos, kind, filter, search: "" });
-    if (ticket !== generation || disposed) return;
-    if (data.viewer !== result.viewer) {
-      modalGeneration++;
-      root.querySelectorAll("dialog").forEach((d) => d.close());
-      return bootstrap();
+    refreshInFlight = true;
+    try {
+      const result = await api2("/items", { repos: data.selectedRepos, kind, filter, search: "", force });
+      if (ticket !== generation || disposed) return;
+      if (data.viewer !== result.viewer) {
+        modalGeneration++;
+        root.querySelectorAll("dialog").forEach((d) => d.close());
+        return bootstrap();
+      }
+      const prevRepos = (data.repos || []).join(",");
+      Object.assign(data, result);
+      if ((data.repos || []).join(",") !== prevRepos) renderPicker();
+      host.observe?.(Object.values(data.tasks || {}), () => refresh({ force: true }), fail);
+      renderItems(data.items);
+      if (data.errors?.length) {
+        const msg = data.errors.map((e) => `${e.repo}: ${e.error}`).join("\uFF1B");
+        if (/rate limit|频率受限|HTTP 403/i.test(msg)) pollBackoffUntil = Date.now() + 12e4;
+        notify(msg, "error");
+      }
+    } catch (error) {
+      if (/rate limit|频率受限|HTTP 403/i.test(String(error?.message || ""))) {
+        pollBackoffUntil = Date.now() + 12e4;
+      }
+      throw error;
+    } finally {
+      if (ticket === generation) refreshInFlight = false;
     }
-    const prevRepos = (data.repos || []).join(",");
-    Object.assign(data, result);
-    if ((data.repos || []).join(",") !== prevRepos) renderPicker();
-    host.observe?.(Object.values(data.tasks || {}), refresh, fail);
-    renderItems(data.items);
-    if (data.errors?.length) notify(data.errors.map((e) => `${e.repo}: ${e.error}`).join("\uFF1B"), "error");
   }
   async function bootstrap() {
     const result = await api2("/bootstrap", { workspacePaths: await host.paths?.() || [] });
@@ -1340,7 +1356,7 @@ ${task.statusShort || "\u5DE5\u4F5C\u533A\u5E72\u51C0"}`));
   const reloadBtn = iconButton(ICONS.refresh(), "\u5237\u65B0\u5217\u8868", async (btn) => {
     btn.classList.add("spinning");
     try {
-      await (data.viewer ? refresh() : bootstrap());
+      await (data.viewer ? refresh({ force: true }) : bootstrap());
     } finally {
       btn.classList.remove("spinning");
     }
@@ -1368,10 +1384,11 @@ ${task.statusShort || "\u5DE5\u4F5C\u533A\u5E72\u51C0"}`));
   root.replaceChildren(header, banner, settings, list);
   bootstrap().catch(fail);
   const timer = setInterval(() => {
-    if (Object.values(data.tasks || {}).some((t) => ["running", "pushing", "pr_submitted"].includes(t.status))) {
+    if (disposed || refreshInFlight || document.hidden || Date.now() < pollBackoffUntil) return;
+    if (Object.values(data.tasks || {}).some((t) => ["running", "pushing"].includes(t.status))) {
       refresh().catch(fail);
     }
-  }, 15e3);
+  }, 3e4);
   return () => {
     disposed = true;
     clearInterval(timer);

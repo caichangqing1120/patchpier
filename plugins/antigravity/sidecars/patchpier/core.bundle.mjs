@@ -567,7 +567,22 @@ async function listRepoItems({ repo, kind = "issue", filter = "open", perPage = 
   }
   return { repo: slug, kind, filter, viewer, items };
 }
+var listItemsCache = /* @__PURE__ */ new Map();
+var searchRateLimitUntil = 0;
+function clearListCache() {
+  listItemsCache.clear();
+}
+function isRateLimitError(error) {
+  return /API rate limit exceeded|secondary rate limit|rate limit/i.test(String(error?.message || error || ""));
+}
 async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage = 40 }) {
+  if (searchRateLimitUntil > Date.now() && !process.env.MOCK_HOME) {
+    return {
+      items: [],
+      errors: [{ repo: repos.join(", "), error: "GitHub Search API \u9891\u7387\u53D7\u9650\u51B7\u5374\u4E2D\uFF0C\u5DF2\u81EA\u52A8\u964D\u7EA7\u4E3A\u6700\u8FD1\u6761\u76EE\u8FC7\u6EE4\uFF0C\u8BF7 1 \u5206\u949F\u540E\u91CD\u8BD5" }],
+      fallback: repos
+    };
+  }
   const repoByLower = new Map(repos.map((r) => [r.toLowerCase(), r]));
   const typeToken = kind === "pr" ? "is:pr" : "is:issue";
   const chunks = [];
@@ -603,6 +618,7 @@ async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage
   for (const [index, result] of results.entries()) {
     const chunk = chunks[index];
     if (result.status === "rejected") {
+      if (isRateLimitError(result.reason)) searchRateLimitUntil = Date.now() + 65e3;
       fallback.push(...chunk);
       errors.push({ repo: chunk.join(", "), error: `${label}\u641C\u7D22\u5931\u8D25\uFF0C\u7ED3\u679C\u4E0D\u5B8C\u6574\uFF0C\u5DF2\u964D\u7EA7\u4E3A\u6700\u8FD1\u6761\u76EE\u8FC7\u6EE4\u3002${result.reason.message}` });
       continue;
@@ -630,11 +646,19 @@ async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage
   }
   return { items, errors, fallback };
 }
-async function listMultiRepoItems({ repos = [], kind = "issue", filter = "open", perPage = 40, search = "", viewer }) {
+async function listMultiRepoItems({ repos = [], kind = "issue", filter = "open", perPage = 40, search = "", viewer, force = false, cacheTtlMs }) {
   const uniqueRepos = [...new Set((Array.isArray(repos) ? repos : [repos]).map(normalizeRepoSlug).filter(isValidRepoSlug))];
   viewer ||= await getViewerLogin();
   if (uniqueRepos.length === 0) {
     return { repos: [], kind, filter, viewer, items: [], errors: [] };
+  }
+  const ttl = cacheTtlMs ?? (process.env.MOCK_HOME ? 0 : 25e3);
+  const cacheKey = `${host}:${viewer}:${kind}:${filter}:${perPage}:${String(search || "").trim()}:${uniqueRepos.join(",")}`;
+  if (!force && ttl > 0) {
+    const hit = listItemsCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return { ...hit.value, items: hit.value.items.map((it) => ({ ...it })), errors: [...hit.value.errors] };
+    }
   }
   const useSearch = filter === "mine" && viewer || filter === "unclaimed" && kind === "issue";
   const { items, errors, fallback } = useSearch ? await listItemsViaSearch({ repos: uniqueRepos, kind, filter, viewer, search, perPage }) : { items: [], errors: [], fallback: uniqueRepos };
@@ -655,7 +679,36 @@ async function listMultiRepoItems({ repos = [], kind = "issue", filter = "open",
     const tb = Date.parse(b.updatedAt || b.createdAt || "") || 0;
     return tb - ta;
   });
-  return { repos: uniqueRepos, kind, filter, viewer, items, errors };
+  const out = { repos: uniqueRepos, kind, filter, viewer, items, errors };
+  if (ttl > 0 && errors.length === 0) {
+    listItemsCache.set(cacheKey, { value: out, expiresAt: Date.now() + ttl });
+    if (listItemsCache.size > 40) listItemsCache.delete(listItemsCache.keys().next().value);
+  }
+  return out;
+}
+async function getPrSummary({ repo, number }) {
+  const slug = normalizeRepoSlug(repo);
+  const num = Number(number);
+  if (!isValidRepoSlug(slug) || !Number.isInteger(num) || num <= 0) {
+    throw new Error(`Invalid PR reference: ${repo}#${number}`);
+  }
+  const warnings = [];
+  const [prRaw, reviews] = await Promise.all([
+    runGhJson(["api", `repos/${slug}/pulls/${num}`]),
+    pages(`repos/${slug}/pulls/${num}/reviews?per_page=100`).catch((error) => {
+      warnings.push(`pulls/${num}/reviews \u8BFB\u53D6\u4E0D\u5168\uFF1A${error.message}`);
+      return [];
+    })
+  ]);
+  const item = mapPrItem(prRaw, slug);
+  const decisions = /* @__PURE__ */ new Map();
+  for (const review of reviews) if (["CHANGES_REQUESTED", "APPROVED", "DISMISSED"].includes(review.state)) decisions.set(review.user?.login, review.state);
+  return {
+    ...item,
+    warnings,
+    reviews,
+    reviewDecision: [...decisions.values()].includes("CHANGES_REQUESTED") ? "CHANGES_REQUESTED" : [...decisions.values()].includes("APPROVED") ? "APPROVED" : ""
+  };
 }
 async function getItem({ repo, kind = "issue", number }) {
   if (!isValidRepoSlug(repo) || !["issue", "pr"].includes(kind) || !Number.isSafeInteger(Number(number)) || number <= 0) throw new Error("\u6761\u76EE\u65E0\u6548");
@@ -1514,7 +1567,7 @@ async function remoteFacts(task, prUrl) {
     if (matches.length !== 1) return { ...facts, status: "unknown", lastError: `\u7CBE\u786E\u5339\u914D\u5230 ${matches.length} \u4E2A PR\uFF0C\u9700\u6838\u67E5\u8FDC\u7AEF` };
     number = matches[0].number;
   }
-  const pr = await getItemDetail({ repo: task.repo, kind: "pr", number });
+  const pr = await getPrSummary({ repo: task.repo, number });
   if (pr.headRepo.toLowerCase() !== (task.headRepo || "").toLowerCase() || pr.headRef !== task.head || pr.baseRef !== task.base || task.workflowRole !== "maintainer" && pr.author.login.toLowerCase() !== task.viewer.toLowerCase()) throw new Error("PR \u6765\u6E90\u6216\u5206\u652F\u4E0D\u5339\u914D");
   const closed = pr.merged || pr.state === "closed";
   const submitted = task.workflowRole === "contributor" || task.workflowRole === "author" && pr.headSha !== task.originalHeadSha;
@@ -1862,7 +1915,7 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
     }).task;
     return deliver(claimed, { ...ref, message: message + callback(claimed), projectId });
   }
-  async function syncTaskStates(repos, kind, viewer, listedItems = []) {
+  async function syncTaskStates(repos, kind, viewer, listedItems = [], { force = false } = {}) {
     const tasks = store.getTasksForRepos(platform, repos, kind, viewer, host);
     const active = Object.values(tasks).filter((task) => !task.historical && ["running", "pushing"].includes(task.status));
     const live = active.length && hostHooks.resolveSessionStates ? await hostHooks.resolveSessionStates(active) : {};
@@ -1875,6 +1928,9 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
       let patch = {};
       try {
         if (task.operation === "push" && ["unknown", "pr_submitted", "pushing", "failed"].includes(task.status)) {
+          if (!force && task.status === "pr_submitted" && !process.env.MOCK_HOME && Date.now() - (Date.parse(task.updatedAt || "") || 0) < 12e4) {
+            continue;
+          }
           const facts = await remoteFacts(task);
           if (facts.status !== "unknown" || stopped || task.status === "unknown" || session?.state === "missing") patch = facts;
         } else if (["running", "review"].includes(task.status)) {
@@ -1925,6 +1981,7 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
     });
     try {
       const response = await postReplyAndClose({ repo, kind, number, body: trimmed, close, closeOnly, mergePr, mergeMethod, viewer, item, checkpoint, evidence });
+      clearListCache();
       const state = store.update((data) => {
         Object.assign(data.directReplies[id], { busy: false, done: true });
         delete data.directReplies[id].body;
@@ -2009,8 +2066,9 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
       const state = store.load();
       const repos = input.repos ?? (input.repo ? [input.repo] : state.selectedRepos);
       const kind = input.kind || "issue";
-      const data = await listMultiRepoItems({ ...input, viewer, repos, kind });
-      const tasks = await syncTaskStates(data.repos, kind, viewer, data.items);
+      const force = input.force === true;
+      const data = await listMultiRepoItems({ ...input, viewer, repos, kind, force });
+      const tasks = await syncTaskStates(data.repos, kind, viewer, data.items, { force });
       const meta = {};
       const errors = [...data.errors || []];
       const settled = await Promise.allSettled(data.repos.map(async (repo) => [repo, await repoMetadata(repo, viewer, store)]));
@@ -2098,6 +2156,7 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
       const { item, viewer, allowedActions } = await inspect(input, false);
       if (!allowedActions.reopen) throw new Error("\u4E0D\u5141\u8BB8\u91CD\u5F00");
       const response = await reopenItem(item);
+      clearListCache();
       store.update((state) => {
         const task = state.tasks[key({ ...item, viewer })];
         if (task) task.status = "idle";
@@ -2146,6 +2205,7 @@ export {
   canonicalizeGitHubImageUrl,
   checkGhAuth,
   checkIdentity,
+  clearListCache,
   createPatchPierApi,
   detectRepoFromPath,
   discoverContributionGuides,
@@ -2158,6 +2218,7 @@ export {
   getAllowedActions,
   getItem,
   getItemDetail,
+  getPrSummary,
   getViewerLogin,
   host,
   inferIssueCategory,

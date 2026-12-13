@@ -1239,21 +1239,38 @@ export function mountPanel(root, host) {
     }
   }
 
-  async function refresh() {
+  let refreshInFlight = false;
+  let pollBackoffUntil = 0;
+
+  async function refresh({ force = false } = {}) {
     const ticket = ++generation;
-    const result = await api('/items', { repos: data.selectedRepos, kind, filter, search: '' });
-    if (ticket !== generation || disposed) return;
-    if (data.viewer !== result.viewer) {
-      modalGeneration++;
-      root.querySelectorAll('dialog').forEach(d => d.close());
-      return bootstrap();
+    refreshInFlight = true;
+    try {
+      const result = await api('/items', { repos: data.selectedRepos, kind, filter, search: '', force });
+      if (ticket !== generation || disposed) return;
+      if (data.viewer !== result.viewer) {
+        modalGeneration++;
+        root.querySelectorAll('dialog').forEach(d => d.close());
+        return bootstrap();
+      }
+      const prevRepos = (data.repos || []).join(',');
+      Object.assign(data, result);
+      if ((data.repos || []).join(',') !== prevRepos) renderPicker();
+      host.observe?.(Object.values(data.tasks || {}), () => refresh({ force: true }), fail);
+      renderItems(data.items);
+      if (data.errors?.length) {
+        const msg = data.errors.map(e => `${e.repo}: ${e.error}`).join('；');
+        if (/rate limit|频率受限|HTTP 403/i.test(msg)) pollBackoffUntil = Date.now() + 120_000;
+        notify(msg, 'error');
+      }
+    } catch (error) {
+      if (/rate limit|频率受限|HTTP 403/i.test(String(error?.message || ''))) {
+        pollBackoffUntil = Date.now() + 120_000;
+      }
+      throw error;
+    } finally {
+      if (ticket === generation) refreshInFlight = false;
     }
-    const prevRepos = (data.repos || []).join(',');
-    Object.assign(data, result);
-    if ((data.repos || []).join(',') !== prevRepos) renderPicker();
-    host.observe?.(Object.values(data.tasks || {}), refresh, fail);
-    renderItems(data.items);
-    if (data.errors?.length) notify(data.errors.map(e => `${e.repo}: ${e.error}`).join('；'), 'error');
   }
 
   async function bootstrap() {
@@ -1317,7 +1334,7 @@ export function mountPanel(root, host) {
 
   const reloadBtn = iconButton(ICONS.refresh(), '刷新列表', async (btn) => {
     btn.classList.add('spinning');
-    try { await (data.viewer ? refresh() : bootstrap()); } finally { btn.classList.remove('spinning'); }
+    try { await (data.viewer ? refresh({ force: true }) : bootstrap()); } finally { btn.classList.remove('spinning'); }
   });
   const cfgBtn = iconButton(ICONS.settings(), '仓库与风格配置', () => {
     settingsOpen = !settingsOpen;
@@ -1341,10 +1358,11 @@ export function mountPanel(root, host) {
   bootstrap().catch(fail);
 
   const timer = setInterval(() => {
-    if (Object.values(data.tasks || {}).some(t => ['running', 'pushing', 'pr_submitted'].includes(t.status))) {
+    if (disposed || refreshInFlight || document.hidden || Date.now() < pollBackoffUntil) return;
+    if (Object.values(data.tasks || {}).some(t => ['running', 'pushing'].includes(t.status))) {
       refresh().catch(fail);
     }
-  }, 15000);
+  }, 30000);
 
   return () => {
     disposed = true;

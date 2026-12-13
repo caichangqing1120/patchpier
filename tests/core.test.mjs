@@ -1201,3 +1201,14 @@ test('filter=unclaimed returns unassigned and self-assigned open issues while ex
   const viaFallback = await api.listItems({ repos: ['a/b'], kind: 'issue', filter: 'unclaimed' });
   assert.deepEqual(viaFallback.items.map(i => i.number), [10, 11]);
 });
+
+test('listMultiRepoItems caches repeated reads and force=true bypasses cache', async (context) => {
+  const { calls } = setup(context);
+  github.clearListCache();
+  await github.listMultiRepoItems({ repos: ['a/b'], kind: 'issue', filter: 'open', viewer: 'tester', cacheTtlMs: 30_000 });
+  const afterFirst = calls().length;
+  await github.listMultiRepoItems({ repos: ['a/b'], kind: 'issue', filter: 'open', viewer: 'tester', cacheTtlMs: 30_000 });
+  assert.equal(calls().length, afterFirst);
+  await github.listMultiRepoItems({ repos: ['a/b'], kind: 'issue', filter: 'open', viewer: 'tester', cacheTtlMs: 30_000, force: true });
+  assert.ok(calls().length > afterFirst);
+});

@@ -62,7 +62,7 @@ async function remoteFacts(task, prUrl) {
     if (matches.length !== 1) return { ...facts, status: 'unknown', lastError: `精确匹配到 ${matches.length} 个 PR，需核查远端` };
     number = matches[0].number;
   }
-  const pr = await gh.getItemDetail({ repo: task.repo, kind: 'pr', number });
+  const pr = await gh.getPrSummary({ repo: task.repo, number });
   if (pr.headRepo.toLowerCase() !== (task.headRepo || '').toLowerCase() || pr.headRef !== task.head || pr.baseRef !== task.base ||
       (task.workflowRole !== 'maintainer' && pr.author.login.toLowerCase() !== task.viewer.toLowerCase())) throw new Error('PR 来源或分支不匹配');
   const closed = pr.merged || pr.state === 'closed';
@@ -372,7 +372,7 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
     return deliver(claimed, { ...ref, message: message + callback(claimed), projectId });
   }
 
-  async function syncTaskStates(repos, kind, viewer, listedItems = []) {
+  async function syncTaskStates(repos, kind, viewer, listedItems = [], { force = false } = {}) {
     const tasks = store.getTasksForRepos(platform, repos, kind, viewer, host);
     const active = Object.values(tasks).filter(task => !task.historical && ['running', 'pushing'].includes(task.status));
     const live = active.length && hostHooks.resolveSessionStates ? await hostHooks.resolveSessionStates(active) : {};
@@ -385,6 +385,9 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
       let patch = {};
       try {
         if (task.operation === 'push' && ['unknown', 'pr_submitted', 'pushing', 'failed'].includes(task.status)) {
+          if (!force && task.status === 'pr_submitted' && !process.env.MOCK_HOME && Date.now() - (Date.parse(task.updatedAt || '') || 0) < 120_000) {
+            continue;
+          }
           const facts = await remoteFacts(task);
           if (facts.status !== 'unknown' || stopped || task.status === 'unknown' || session?.state === 'missing') patch = facts;
         } else if (['running', 'review'].includes(task.status)) {
@@ -437,6 +440,7 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
     const checkpoint = progress => store.update(state => { state.directReplies[id].evidence = progress; });
     try {
       const response = await gh.postReplyAndClose({ repo, kind, number, body: trimmed, close, closeOnly, mergePr, mergeMethod, viewer, item, checkpoint, evidence });
+      gh.clearListCache();
       const state = store.update(data => {
         Object.assign(data.directReplies[id], { busy: false, done: true });
         delete data.directReplies[id].body;
@@ -506,8 +510,9 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
       const state = store.load();
       const repos = input.repos ?? (input.repo ? [input.repo] : state.selectedRepos);
       const kind = input.kind || 'issue';
-      const data = await gh.listMultiRepoItems({ ...input, viewer, repos, kind });
-      const tasks = await syncTaskStates(data.repos, kind, viewer, data.items);
+      const force = input.force === true;
+      const data = await gh.listMultiRepoItems({ ...input, viewer, repos, kind, force });
+      const tasks = await syncTaskStates(data.repos, kind, viewer, data.items, { force });
       const meta = {};
       const errors = [...(data.errors || [])];
       const settled = await Promise.allSettled(data.repos.map(async repo => [repo, await gh.repoMetadata(repo, viewer, store)]));
@@ -581,6 +586,7 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
       const { item, viewer, allowedActions } = await inspect(input, false);
       if (!allowedActions.reopen) throw new Error('不允许重开');
       const response = await gh.reopenItem(item);
+      gh.clearListCache();
       store.update(state => {
         const task = state.tasks[key({ ...item, viewer })];
         if (task) task.status = 'idle';
