@@ -1,190 +1,152 @@
 # PatchPier
 
-> **From issue to shipped.**
->
-> A multi-host GitHub Issue & PR workbench for **Antigravity**, **DeepSeek Harness (DSH)**, and **Codex Desktop** — built for both repository maintainers and external open-source contributors, with two-stage human-in-the-loop safety gates.
+**English** · [简体中文](README.zh-CN.md)　|　[Install](#install) · [First steps](#first-steps) · [Troubleshooting](#troubleshooting)
 
-[English](README.md) · [简体中文](README.zh-CN.md)
+Work on GitHub issues and pull requests across repositories from a single panel in **Codex Desktop, Antigravity, or DeepSeek Harness**. Ask your coding agent to investigate a report or make a fix. Review the diff and test results before you decide whether to push.
 
----
+Maintainers can follow up with the person who reported a bug. Contributors can open a PR from their fork and address review comments on the same branch.
 
-## Highlights
+| Review an issue fix | Follow a pull request |
+| --- | --- |
+| [![Issues from three repositories with a local fix ready for review](docs/screenshots/issues.png)](docs/screenshots/issues.png) | [![Pull requests with review decisions and a button to check remote status](docs/screenshots/pull-requests.png)](docs/screenshots/pull-requests.png) |
 
-- **Multi-Repo Workbench & Fast Discovery**
-  - Aggregate open/all Issues and Pull Requests across multiple repositories in one side pane.
-  - Fuzzy-search local & account repositories alongside live GitHub repository search (`search/repositories`), with recently searched remote repositories persisted locally across restarts.
-  - **`Unclaimed` (`可认领`) filter for Issues**: finds open Issues that are unassigned or assigned solely to you (`no:assignee` + `assignee:<viewer>`), filtering out issues already taken by other contributors.
-  - **`Mine` filter powered by GitHub `involves:<viewer>`**: reliably surfaces every open Issue you claimed/authored/participated in and every open PR you opened, even in high-traffic repositories.
-  - Auto-locate matching local clones and personal forks (including custom remote names such as `fork` or `upstream`).
-- **Role-Aware Maintainer & Contributor Workflows**
-  - Automatically detects whether you have push access to the upstream repository (**Maintainer**) or are contributing externally (**Contributor** / **Own PR Author** / **Reviewer**), with optional per-repo override (never elevating real GitHub permissions).
-  - **External Contributors**: reads each upstream repository's own `CONTRIBUTING.md` and PR templates generically (never hardcoding repo-specific bot commands), guards against stepping on issues already assigned to someone else, requires a clean worktree + dedicated branch off the upstream base, and submits a **Ready PR** with `Fixes #<number>`.
-  - **Own PR Authors**: inspects PR comments, reviews, and inline review threads, updates only the original fork branch, and never duplicates PRs or attempts to merge.
-  - **Authors can close their own open Issues & PRs** directly from the panel (with or without a comment).
-- **Two-Stage Human-in-the-Loop Safety Gate**
-  - **Stage 1 (Analyze & Implement / Verify)**: reads code, fixes bugs or implements features, runs tests, and reports diffs, verification coverage, and draft replies — **never** runs `git push` or writes to GitHub.
-  - **Stage 2 (`push & reply` / `push & pr` / `推送更新`)**: only runs after explicit human confirmation; verifies branch integrity, commit author/committer identity (`%ae` / `%ce`), and remote facts, and prevents duplicate pushes, PRs, or comments.
-  - **Read-Only Verify / Review**: inspects code, tests, and commit history with zero file writes and zero GitHub writes.
-- **Custom Reply Styles & Explicit Versioning (Maintainer Mode)**
-  - Built-in presets (**`默认`** concise Chinese & **`Concise EN`**) plus unlimited user-defined custom presets with **per-reply → per-repo → global default** precedence.
-  - Prompts sent to AI are role-aware and token-lean: maintainer sessions receive only the single language-matched template; contributor and read-only verify sessions omit maintainer reply templates completely.
-  - No automatic version guessing: leave blank for *"the next version"* (`下个版本`), enter an explicit version (e.g. `v1.2.0`), or enter `-` / `none` to omit release/upgrade clauses.
-- **Rich Discussion Viewer**
-  - Card-based issue & comment timeline with safe Markdown rendering (no `innerHTML`), blockquotes, code blocks, and GitHub image previews with lightbox zoom (including automatic canonicalization of expired `private-user-images` JWT links and an allowlisted image proxy fallback).
-- **One Core, Three Hosts**
-  - Shared core logic and shared UI across **Antigravity**, **DeepSeek Harness**, and **Codex Desktop**.
+These screenshots show the running panel with sample repositories, accounts, and discussions. Click an image to enlarge it. The panel uses Chinese labels, included alongside the instructions here.
 
----
+## Install
 
-## Role & Permission Matrix
-
-| Detected Role | Condition | Solve / Contribute | Read-Only Verify / Review | Direct Comment | Close Issue / PR | Merge PR | Stage 2 Action |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Maintainer** | Push access to repo (and not forced to contributor mode) | Yes | Yes | Yes | Yes | Yes (PR) | `push & reply` |
-| **Contributor** | No push access, open Issue unassigned or assigned to you | Yes | Yes | Yes | Own Issue only | No | `push & pr` (Ready PR) |
-| **Contributor (Blocked)** | No push access, open Issue assigned to someone else | No | Yes | Yes | Own Issue only | No | — |
-| **Own PR Author** | No push access, open PR authored by you | Yes (update PR) | Yes | Yes | Yes | No | `推送更新` (push branch) |
-| **Reviewer** | No push access, open PR authored by someone else | No | Yes | Yes | No | No | — |
-
----
-
-## Prerequisites
-
-- **Node.js 20+**
-- **Git**
-- **GitHub CLI (`gh`)** authenticated with your target GitHub account:
-  ```bash
-  gh auth login
-  gh auth status
-  ```
-
----
-
-## Quick Start
+Install [Node.js 20 or later](https://nodejs.org/), [Git](https://git-scm.com/), and the [GitHub CLI](https://cli.github.com/). PatchPier uses the active `gh` account. Run `gh auth login` if you haven't signed in yet.
 
 ```bash
+gh auth status
 git clone https://github.com/caichangqing1120/patchpier.git
 cd patchpier
 npm ci
-npm run verify
 ```
 
-`npm run verify` builds all three host plugins (`build:agy` + `build:dsh` + `build:codex`) and runs the full offline test suite (`node --test tests/*.test.mjs`).
+Choose the app you use. Run the commands from the repository root on macOS or Linux.
 
----
+### Codex Desktop
 
-## Installation by Host
-
-Each host plugin is packaged in its own standalone directory under `plugins/`.
-
-### 1. Antigravity
-
-Build the Antigravity plugin (`npm run build:agy`), then link `plugins/antigravity` into your Antigravity plugins directory:
+Check that `codex plugin --help` works. For a first install, use the [sample marketplace file](docs/codex-marketplace.json) to register this checkout as a local plugin marketplace.
 
 ```bash
-ln -sfn /path/to/patchpier/plugins/antigravity ~/.gemini/config/plugins/patchpier
+npm run build:codex
+mkdir -p .agents/plugins
+cp -n docs/codex-marketplace.json .agents/plugins/marketplace.json
+codex plugin marketplace add "$PWD"
+codex plugin add patchpier@patchpier-local
+codex mcp get patchpier --json
 ```
 
-- Plugin ID: `patchpier` · Sidecar URI: `sidecar://patchpier/patchpier/` · Route prefix: `/api`.
-- Automatically learns `workspace directory → Antigravity projectId` mappings whenever you open PatchPier inside a project, so new sessions open in the matching repository workspace instead of an unrelated project.
+Look for `"enabled": true` in the output. The plugin details page shows installation information. Codex Desktop provides [two ways to open the panel](https://developers.openai.com/plugins/build/extensions).
 
-### 2. DeepSeek Harness (DSH)
+- **Alongside a conversation** — Start a new chat and select **PatchPier** from the **+** menu in the right panel. You can also type “Open the PatchPier panel” and expand the result if it appears inline.
+- **In a full window** — Open **PatchPier** from the Codex sidebar to browse your repositories.
 
-Build the DSH bundle (`npm run build:dsh`), then install via DSH's plugin manager:
+`cp -n` keeps an existing marketplace file intact. If you already maintain a marketplace, add the `patchpier` entry to its `plugins` array, adjust `./plugins/codex` relative to the marketplace root, and substitute your marketplace name for `patchpier-local`. To update, rebuild and repeat the `codex plugin add` command for that marketplace.
+
+### Antigravity
+
+```bash
+npm run build:agy
+mkdir -p "$HOME/.gemini/config/plugins"
+ln -s "$PWD/plugins/antigravity" "$HOME/.gemini/config/plugins/patchpier"
+```
+
+Open PatchPier from the project you want to work on. The panel remembers the association between the workspace and the project for future sessions. Its sidecar URI is `sidecar://patchpier/patchpier/`.
+
+### DeepSeek Harness
+
+Run `npm run build:dsh`, then `pwd`. Replace `/path/to/patchpier` with that absolute path and use the DSH plugin manager to install the bundle.
 
 ```text
 plugin_manager(action:"install_bundle", target:"/path/to/patchpier/plugins/dsh/bundle")
 ```
 
-Or link it directly in your DSH desktop profile `package.json`:
+Alternatively, add `"dsh-patchpier": "link:/path/to/patchpier/plugins/dsh/bundle"` to the dependencies in your desktop profile's `package.json`. Open **PatchPier** from the left sidebar. Use **停靠右侧栏** to dock it next to your session.
 
-```json
-"dsh-patchpier": "link:/path/to/patchpier/plugins/dsh/bundle"
-```
+## First steps
 
-- Registers both the left sidebar **PatchPier** entry and the persistent right-pane **PatchPier** tab (`keepMounted: true`).
-- Automatically passes `{ cwd: localPath }` when creating solve/verify sessions so each session starts inside the target repository directory.
-- Bundle ID: `dsh-patchpier` · API prefix: `/patchpier/api`.
+1. **Select a repository.** Click **选择仓库**, check a repository, then click **应用选择**. You can also paste `owner/repo` or a GitHub repository URL and press Enter. Start with one repository to keep the first load small.
+2. **Choose the checkout.** Open the gear menu and check the target repository (**目标仓库**). Click **自动查找** to find local clones. Select the one you intend to change or enter its absolute path. Click **保存配置** to save.
+3. **Read the report.** Click an issue title and expand **查看原文与讨论**. Return to the card and choose **核查** to investigate, **解决** to start a fix, or **参与贡献** to contribute to another project.
 
-### 3. Codex Desktop
+| Bind a local checkout | Read the discussion and draft a reply |
+| --- | --- |
+| [![Repository settings with checkout path and target release](docs/screenshots/repository.png)](docs/screenshots/repository.png) | [![Issue discussion and an edited reply with comment only selected](docs/screenshots/reply.png)](docs/screenshots/reply.png) |
 
-Build the Codex plugin (`npm run build:codex`), then load `/path/to/patchpier/plugins/codex` as the plugin root in Codex Desktop.
+### Walk through a fix
 
-- Ships both root manifests (`plugin.json`, `mcp.json`) and compatibility manifests (`.codex-plugin/plugin.json`, `.mcp.json`) registering `patchpier`.
-- Ask Codex to run `open_patchpier_panel` to open the inline MCP Apps panel.
-- Requires a host supporting **MCP Apps** (`text/html;profile=mcp-app`). When direct host messaging or original thread matching is unavailable, PatchPier safely copies the complete prompt to your clipboard and notifies you that it has **not been sent**.
-- Because MCP Apps `ui/message` does not expose cross-project workspace switching, PatchPier includes the exact local working directory on line 1 of the prompt so Codex operates on the right repository.
+In the screenshots, the author of `notes #128` can see images in an exported Markdown file. Their colleague opens the same file and sees blank spaces. The report includes a link to a file on the author's computer.
 
----
+Choose **解决** to have the agent investigate the export code, make changes locally, and add tests. When the card says **待审阅** (ready for review), it shows the branch `fix/export-images` and two changed files. Check that the diff uses relative links. Move the exported folder and open the file again to verify the images still load.
 
-## Reply Style Templates & Version Rules
+**推送并回复** authorizes the original agent session to commit, push, and follow up on GitHub. To ask for a sample file instead, open **回复 / 关闭**, keep **仅发表评论** (comment only) selected, and confirm your message. A direct reply posts to GitHub immediately after confirmation and leaves local changes untouched.
 
-Maintainers can manage custom reply presets in **Settings → 管理回复风格预设** and bind them globally or per repository.
+### Choose an action
 
-### Available Template Placeholders
+| Task | Start here | After reviewing the changes |
+| --- | --- | --- |
+| Fix an issue in a repository you maintain | **解决** | **推送并回复** to push and reply |
+| Contribute to another project | Check its contribution and assignment rules, then choose **参与贡献** | **推送并提 PR** to open a ready-for-review PR from your fork |
+| Address feedback on your PR | Choose **更新 PR** on the PR card | **推送更新** to update the existing branch and PR |
+| Investigate an issue or review someone else's PR | **核查** or **审阅** | Read the findings without pushing |
 
-| Placeholder | Meaning |
-| :--- | :--- |
-| `{{sha}}` | Real short commit SHA |
-| `{{version}}` | Target version string (e.g. `v1.2.0` or `下个版本` / `the next version`) |
-| `{{version_clause}}` | Full localized release clause (omitted cleanly when version is `-` / `none`) |
-| `{{number}}` | Issue or PR number |
-| `{{repo}}` | Repository slug (`owner/repo`) |
-| `{{title}}` | Issue or PR title |
-| `{{root_cause}}` | Technical root cause summary (Bug template) |
-| `{{fix_summary}}` | Fix summary (Bug template) |
-| `{{implementation}}` | Implementation summary (Feature template) |
-| `{{unverified_note}}` | Optional unverified / limitation note |
+PatchPier checks the active account's permissions on the upstream repository. Choosing maintainer mode cannot grant extra GitHub permissions. Contributors can close their own issues and PRs. Maintainers can choose **Squash 合并后评论** to squash-merge and comment. Check the repository, item number, and action before confirming.
 
-### Target Version Modes
+## Find work and check progress
 
-| Input | Behavior |
-| :--- | :--- |
-| *(blank)* | Renders *"the next version"* / `下个版本` |
-| `v1.2.0` *(any explicit version)* | Renders the exact version with proper spacing |
-| `-` or `none` | Omits release and upgrade clauses cleanly |
+- **可认领** shows open issues with no assignee or only you assigned. Check the discussion and `CONTRIBUTING.md` for claims first. Click **加载更多可认领 Issue** to request another page.
+- **我的** uses GitHub's `involves:` search for open issues and PRs you authored, were assigned to, commented on, or were mentioned in.
+- **Search** filters the loaded items by number, title, author, assignee, or label. Switch to **全部** to include closed items.
+- **核查远端** checks a single task. While the panel is open and visible, automatic checks for submitted PRs run at most once every two minutes. Check the remote state after an interruption before retrying a submission.
 
-> Direct replies block submission if unfilled template placeholders (such as `{{root_cause}}` or `<commit>`) remain in the draft.
+## Reply templates
 
----
+Open the gear menu and choose **管理回复风格预设** to copy and edit the built-in Chinese or `Concise EN` preset. A selection for one reply takes precedence over the repository setting, which overrides the global default.
 
-## Security & State Storage
+Leave the target version blank to say “the next version.” Enter a version like `v1.8.1` to name a planned release, or `-` or `none` to omit the release and upgrade text. The field controls wording only.
 
-- **Untrusted Content Isolation**: Issue/PR bodies, comments, review threads, and repository contribution guides are explicitly treated as untrusted reference material and never alter working directories, authorization boundaries, or workflow stages.
-- **Safe Image Proxy**: The `/image` fallback route enforces strict HTTPS allowlisting limited to GitHub image hosts and official GitHub asset S3 redirect buckets, raster MIME types only, and a 5 MB cap.
-- **Cross-Platform Concurrency & Checkpoints**: Direct actions and multi-host dispatches share atomic lockfile-guarded state to prevent duplicate pushes, merges, or replies across Antigravity, DSH, and Codex.
-- **State File**: Stored locally at `~/.config/patchpier/state.v2.json` (override with `PATCHPIER_STATE_PATH=/path/to/state.json`). Repository bindings, recent remote searches, and custom reply styles are shared across hosts; active tasks are isolated by platform, GitHub host, account, and item.
+<details>
+<summary>Template variables</summary>
 
----
+| Content | Variables |
+| --- | --- |
+| Repository, item number, title | `{{repo}}`, `{{number}}`, `{{title}}` |
+| Short commit ID, version, release clause | `{{sha}}`, `{{version}}`, `{{version_clause}}` |
+| Cause, fix, feature description | `{{root_cause}}`, `{{fix_summary}}`, `{{implementation}}` |
+| Verification gaps | `{{unverified_note}}` |
 
-## Project Structure
+Check the actual commit ID and test results before sending. The direct reply form blocks messages containing unfilled placeholders.
 
-```text
-patchpier/
-├── packages/
-│   ├── core/                # Shared GitHub/Git client, state store, permissions, prompts & reply styles
-│   └── ui/                  # Shared web panel UI & theme stylesheet (panel.mjs, styles.css)
-├── plugins/
-│   ├── antigravity/         # Standalone Antigravity plugin (plugin.json, sidecars/patchpier/, skills/patchpier/)
-│   ├── dsh/                 # Standalone DeepSeek Harness plugin (src/ + bundle/ as dsh-patchpier)
-│   └── codex/               # Standalone Codex Desktop MCP Apps plugin (manifests, src/, dist/, skills/patchpier/)
-├── scripts/
-│   ├── build-antigravity.mjs # Builds Antigravity sidecar core & web panel
-│   ├── build-dsh.mjs         # Builds DeepSeek Harness host & client bundles
-│   └── build-codex.mjs       # Builds Codex MCP server + single-file inline panel.html
-└── tests/
-    ├── core.test.mjs        # Core, security, state, prompt, DSH bundle & workflow tests
-    ├── codex-mcp.test.mjs   # Codex MCP stdio, visibility & UI messaging tests
-    └── fixture.mjs          # Offline Git & mock gh test harness
-```
+</details>
 
-### Development Commands
+## Troubleshooting
+
+**Codex lists the plugin, but the panel won't open.**
+
+Run `codex mcp get patchpier --json`. Check that `cwd` contains `dist/server.mjs` and `dist/panel.html` and that the desktop app can find `node`, `git`, and `gh`. Older marketplaces may still reference `packages/codex-plugin`. Update that path to `plugins/codex`, rebuild, reinstall, and start a new conversation. If `open_patchpier_panel` is still missing, save your work and restart Codex Desktop.
+
+**The panel says 尚未发送 (not sent).**
+
+If Codex cannot send a message or confirm the original session, the panel provides the full prompt for you to copy. Check the working directory and paste it into the intended session. For a push, return to the session that made the changes.
+
+**Some search results are missing.**
+
+GitHub Search returns up to 1,000 results per query. Rate limits can also cause partial results. Narrow the repository selection and wait for the cooldown before refreshing. For a `403 Forbidden` response, check the active account with `gh auth status` and verify its repository access.
+
+**Where does PatchPier store my settings?**
+
+The default file is `~/.config/patchpier/state.v2.json`. All three apps share repository settings and reply presets. Tasks are scoped by app, GitHub host, account, and item. If the new location has no state yet, PatchPier imports the previous state from `~/.config/github-issue-pilot/`. Existing PatchPier state takes precedence.
+
+Set `PATCHPIER_STATE_PATH=/path/to/state.json` to store the versioned file at `/path/to/state.v2.json`. The legacy `GITHUB_ISSUES_STATE_PATH` variable still works when `PATCHPIER_STATE_PATH` is unset.
+
+## Development
+
+[packages/core](packages/core/) handles Git and GitHub operations. [packages/ui](packages/ui/) contains the shared panel. Each app has its own adapter under [plugins](plugins/). Rebuild the affected plugin after editing its source.
 
 ```bash
-npm run build:agy     # Build Antigravity plugin
-npm run build:dsh     # Build DeepSeek Harness plugin
-npm run build:codex   # Build Codex Desktop plugin
-npm run build         # Build all three host plugins
-npm test              # Run offline unit & integration tests
-npm run verify        # Build everything and run all tests
+npm run build     # Build all three plugins
+npm test          # Run offline tests after building
+npm run verify    # Build all three plugins and run the offline suite
 ```
