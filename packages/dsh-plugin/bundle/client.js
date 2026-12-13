@@ -1030,14 +1030,18 @@ function mountPanel(root, host) {
       el("summary", "pp-collapse-summary", `\u67E5\u770B\u539F\u6587\u4E0E\u8BA8\u8BBA\uFF08${detail.comments.length} \u6761\u8BC4\u8BBA\uFF09`),
       threadWrap
     );
+    const isMaintainer = allowedActions.workflowRole === "maintainer";
     const draft = drafts.open(info.viewer, ref);
     const bodyArea = el("textarea", "pp-textarea");
     bodyArea.rows = 8;
     bodyArea.placeholder = "\u8F93\u5165\u56DE\u590D\u6B63\u6587\u2026";
-    bodyArea.value = draft.edited ? draft.body : info.replyDraft;
+    bodyArea.value = draft.edited ? draft.body : isMaintainer ? info.replyDraft : "";
     bodyArea.oninput = () => draft.edit(bodyArea.value);
     const choices = [["comment", "\u4EC5\u53D1\u8868\u8BC4\u8BBA"]];
-    if (allowedActions.close) choices.push(["close", ref.kind === "pr" ? "\u8BC4\u8BBA\u540E\u5173\u95ED PR" : "\u8BC4\u8BBA\u540E\u5173\u95ED Issue"]);
+    if (allowedActions.close) {
+      choices.push(["close", ref.kind === "pr" ? "\u8BC4\u8BBA\u540E\u5173\u95ED PR" : "\u8BC4\u8BBA\u540E\u5173\u95ED Issue"]);
+      choices.push(["close-only", ref.kind === "pr" ? "\u76F4\u63A5\u5173\u95ED PR\uFF08\u4E0D\u8BC4\u8BBA\uFF09" : "\u76F4\u63A5\u5173\u95ED Issue\uFF08\u4E0D\u8BC4\u8BBA\uFF09"]);
+    }
     if (allowedActions.mergePr) choices.push(["merge", "Squash \u5408\u5E76\u540E\u8BC4\u8BBA"]);
     const modeSel = select(choices);
     const versionInput = input(info.targetVersion, "\u7559\u7A7A\u5199\u300C\u4E0B\u4E2A\u7248\u672C\u300D\uFF0C\u586B - \u7701\u7565");
@@ -1048,44 +1052,57 @@ function mountPanel(root, host) {
       ...ref,
       item: { repo: ref.repo, kind: ref.kind, number: ref.number, title: detail.title, state: detail.state, merged: detail.merged, labels: detail.labels },
       workflowRole: allowedActions.workflowRole,
-      close: modeSel.value === "close",
+      close: modeSel.value === "close" || modeSel.value === "close-only",
       mergePr: modeSel.value === "merge",
       template: tplSel.value,
       shortSha: shaInput.value,
       targetVersion: versionInput.value,
       overrideStyleId: styleSel.value
     });
+    const bodyField = field("\u56DE\u590D\u6B63\u6587", bodyArea);
+    const submitBtn = button("\u53D1\u5E03\u56DE\u590D", async () => {
+      const isCloseOnly = modeSel.value === "close-only";
+      if (!await confirmAction(`\u786E\u8BA4\u5BF9 ${ref.repo}#${ref.number} \u6267\u884C\u300C${modeSel.selectedOptions[0].text}\u300D\uFF1F`, "\u786E\u8BA4\u6267\u884C", "\u53D6\u6D88")) return;
+      await api2("/direct-reply", { ...buildArgs(), body: isCloseOnly ? "" : bodyArea.value });
+      draft.request()("");
+      dialog.close();
+      notify(isCloseOnly ? `\u5DF2\u5173\u95ED #${ref.number}` : "\u5DF2\u53D1\u5E03\u56DE\u590D", "success");
+      await refresh();
+    }, "primary");
+    function syncModeUi() {
+      const isCloseOnly = modeSel.value === "close-only";
+      bodyField.classList.toggle("hidden", isCloseOnly);
+      submitBtn.textContent = isCloseOnly ? ref.kind === "pr" ? "\u5173\u95ED PR" : "\u5173\u95ED Issue" : modeSel.value === "close" ? "\u8BC4\u8BBA\u5E76\u5173\u95ED" : modeSel.value === "merge" ? "\u5408\u5E76\u5E76\u8BC4\u8BBA" : "\u53D1\u5E03\u56DE\u590D";
+    }
     async function regenerate() {
+      if (!isMaintainer || modeSel.value === "close-only") return;
       if (draft.edited && !await confirmAction("\u68C0\u6D4B\u5230\u4F60\u5DF2\u624B\u52A8\u7F16\u8F91\u8349\u7A3F\uFF0C\u662F\u5426\u7528\u6A21\u677F\u66FF\u6362\uFF1F", "\u66FF\u6362\u8349\u7A3F", "\u4FDD\u7559\u539F\u7A3F")) return;
       const apply2 = draft.request();
       const response = await api2("/draft", buildArgs());
       if (dialog.open && ticket === modalGeneration && apply2(response.draft)) bodyArea.value = draft.body;
     }
-    for (const ctrl of [styleSel, tplSel, versionInput, shaInput, modeSel]) {
+    modeSel.onchange = () => {
+      syncModeUi();
+      if (isMaintainer && modeSel.value !== "close-only") regenerate().catch(fail);
+    };
+    for (const ctrl of [styleSel, tplSel, versionInput, shaInput]) {
       ctrl.onchange = () => regenerate().catch(fail);
     }
-    const isMaintainer = allowedActions.workflowRole === "maintainer";
+    syncModeUi();
     appendNodes(
       body,
       contextDetails,
       detail.warnings?.length ? el("div", "pp-notice amber", detail.warnings.join("\uFF1B")) : null,
-      !isMaintainer ? el("div", "pp-notice info", "\u5F53\u524D\u4E3A\u5916\u90E8\u8D21\u732E/\u5BA1\u9605\u6A21\u5F0F\uFF0C\u4EC5\u53D1\u8868\u666E\u901A\u8BC4\u8BBA\uFF1B\u4EE3\u7801\u63D0\u4EA4\u8BF7\u4F7F\u7528\u5361\u7247\u300C\u63A8\u9001\u5E76\u63D0 PR\u300D\u3002") : null,
-      isMaintainer ? el("div", "pp-grid-2", field("\u6267\u884C\u52A8\u4F5C", modeSel), field("\u56DE\u590D\u98CE\u683C", styleSel)) : null,
+      !isMaintainer ? el("div", "pp-notice info", allowedActions.close ? `\u8FD9\u662F\u4F60\u672C\u4EBA\u63D0\u4EA4\u7684 ${ref.kind === "pr" ? "PR" : "Issue"}\uFF0C\u53EF\u53D1\u8868\u8BC4\u8BBA\u6216\u76F4\u63A5\u5173\u95ED\uFF1B\u4EE3\u7801\u63D0\u4EA4\u8BF7\u4F7F\u7528\u5361\u7247\u300C\u63A8\u9001\u5E76\u63D0 PR / \u63A8\u9001\u66F4\u65B0\u300D\u3002` : "\u5F53\u524D\u4E3A\u5916\u90E8\u8D21\u732E/\u5BA1\u9605\u6A21\u5F0F\uFF0C\u4EC5\u53D1\u8868\u666E\u901A\u8BC4\u8BBA\uFF1B\u4EE3\u7801\u63D0\u4EA4\u8BF7\u4F7F\u7528\u5361\u7247\u300C\u63A8\u9001\u5E76\u63D0 PR\u300D\u3002") : null,
+      isMaintainer ? el("div", "pp-grid-2", field("\u6267\u884C\u52A8\u4F5C", modeSel), field("\u56DE\u590D\u98CE\u683C", styleSel)) : allowedActions.close ? field("\u6267\u884C\u52A8\u4F5C", modeSel) : null,
       isMaintainer ? el("div", "pp-grid-3", field("\u6A21\u677F\u7C7B\u578B", tplSel), field("\u63D0\u4EA4 SHA", shaInput), field("\u76EE\u6807\u7248\u672C", versionInput)) : null,
-      field("\u56DE\u590D\u6B63\u6587", bodyArea),
+      bodyField,
       el(
         "div",
         "pp-modal-footer",
         button("\u53D6\u6D88", () => dialog.close(), "ghost"),
         isMaintainer ? button("\u5957\u7528\u6A21\u677F", regenerate, "secondary") : null,
-        button("\u53D1\u5E03\u56DE\u590D", async () => {
-          if (!await confirmAction(`\u786E\u8BA4\u5BF9 ${ref.repo}#${ref.number} \u6267\u884C\u300C${modeSel.selectedOptions[0].text}\u300D\uFF1F`, "\u786E\u8BA4\u53D1\u5E03", "\u53D6\u6D88")) return;
-          await api2("/direct-reply", { ...buildArgs(), body: bodyArea.value });
-          draft.request()("");
-          dialog.close();
-          notify("\u5DF2\u53D1\u5E03\u56DE\u590D", "success");
-          await refresh();
-        }, "primary")
+        submitBtn
       )
     );
   }
@@ -1234,7 +1251,7 @@ ${task.statusShort || "\u5DE5\u4F5C\u533A\u5E72\u51C0"}`));
         if (await confirmAction(`\u91CD\u65B0\u6253\u5F00 ${repo}#${number}\uFF1F`, "\u91CD\u65B0\u6253\u5F00", "\u53D6\u6D88")) await update("/reopen");
       }, "ghost"));
     }
-    if (!active) btnRow.append(button("\u76F4\u63A5\u56DE\u590D", () => reply(ref), "ghost"));
+    if (!active) btnRow.append(button(actions.close ? "\u56DE\u590D / \u5173\u95ED" : "\u76F4\u63A5\u56DE\u590D", () => reply(ref), "ghost"));
     article.append(btnRow);
     return article;
   }

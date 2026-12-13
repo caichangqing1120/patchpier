@@ -769,10 +769,11 @@ export async function postReplyAndClose({
   const slug = normalizeRepoSlug(repo);
   const num = Number(number);
   const text = String(body || '').trim();
+  const closeOnly = close && !mergePr && !text;
   if (!isValidRepoSlug(slug) || !Number.isInteger(num) || num <= 0) {
     throw new Error(`Invalid item reference: ${repo}#${number}`);
   }
-  if (!text) {
+  if (!text && !closeOnly) {
     throw new Error('Reply body cannot be empty');
   }
 
@@ -787,7 +788,7 @@ export async function postReplyAndClose({
     if (!merged.merged) throw new Error('尚未确认合并，请核查远端');
     save({ merged: true, method: mergeMethod, mergeSha: merged.mergeSha });
   }
-  if (!evidence.commentUrl) {
+  if (!closeOnly && !evidence.commentUrl) {
     if (evidence.commentAttempted) {
       const comments = await pages(`repos/${slug}/issues/${num}/comments?per_page=100`);
       const normalize = s => String(s || '').replace(/\r\n/g, '\n').trim();
@@ -812,7 +813,7 @@ export async function postReplyAndClose({
     repo: slug,
     kind,
     number: num,
-    commentUrl: evidence.commentUrl,
+    commentUrl: evidence.commentUrl || '',
     action: evidence,
   };
 }

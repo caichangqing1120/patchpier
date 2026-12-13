@@ -984,15 +984,19 @@ export function mountPanel(root, host) {
       threadWrap
     );
 
+    const isMaintainer = allowedActions.workflowRole === 'maintainer';
     const draft = drafts.open(info.viewer, ref);
     const bodyArea = el('textarea', 'pp-textarea');
     bodyArea.rows = 8;
     bodyArea.placeholder = '输入回复正文…';
-    bodyArea.value = draft.edited ? draft.body : info.replyDraft;
+    bodyArea.value = draft.edited ? draft.body : (isMaintainer ? info.replyDraft : '');
     bodyArea.oninput = () => draft.edit(bodyArea.value);
 
     const choices = [['comment', '仅发表评论']];
-    if (allowedActions.close) choices.push(['close', ref.kind === 'pr' ? '评论后关闭 PR' : '评论后关闭 Issue']);
+    if (allowedActions.close) {
+      choices.push(['close', ref.kind === 'pr' ? '评论后关闭 PR' : '评论后关闭 Issue']);
+      choices.push(['close-only', ref.kind === 'pr' ? '直接关闭 PR（不评论）' : '直接关闭 Issue（不评论）']);
+    }
     if (allowedActions.mergePr) choices.push(['merge', 'Squash 合并后评论']);
     const modeSel = select(choices);
     const versionInput = input(info.targetVersion, '留空写「下个版本」，填 - 省略');
@@ -1004,7 +1008,7 @@ export function mountPanel(root, host) {
       ...ref,
       item: { repo: ref.repo, kind: ref.kind, number: ref.number, title: detail.title, state: detail.state, merged: detail.merged, labels: detail.labels },
       workflowRole: allowedActions.workflowRole,
-      close: modeSel.value === 'close',
+      close: modeSel.value === 'close' || modeSel.value === 'close-only',
       mergePr: modeSel.value === 'merge',
       template: tplSel.value,
       shortSha: shaInput.value,
@@ -1012,38 +1016,63 @@ export function mountPanel(root, host) {
       overrideStyleId: styleSel.value,
     });
 
+    const bodyField = field('回复正文', bodyArea);
+    const submitBtn = button('发布回复', async () => {
+      const isCloseOnly = modeSel.value === 'close-only';
+      if (!await confirmAction(`确认对 ${ref.repo}#${ref.number} 执行「${modeSel.selectedOptions[0].text}」？`, '确认执行', '取消')) return;
+      await api('/direct-reply', { ...buildArgs(), body: isCloseOnly ? '' : bodyArea.value });
+      draft.request()('');
+      dialog.close();
+      notify(isCloseOnly ? `已关闭 #${ref.number}` : '已发布回复', 'success');
+      await refresh();
+    }, 'primary');
+
+    function syncModeUi() {
+      const isCloseOnly = modeSel.value === 'close-only';
+      bodyField.classList.toggle('hidden', isCloseOnly);
+      submitBtn.textContent = isCloseOnly
+        ? (ref.kind === 'pr' ? '关闭 PR' : '关闭 Issue')
+        : modeSel.value === 'close'
+          ? '评论并关闭'
+          : modeSel.value === 'merge'
+            ? '合并并评论'
+            : '发布回复';
+    }
+
     async function regenerate() {
+      if (!isMaintainer || modeSel.value === 'close-only') return;
       if (draft.edited && !await confirmAction('检测到你已手动编辑草稿，是否用模板替换？', '替换草稿', '保留原稿')) return;
       const apply = draft.request();
       const response = await api('/draft', buildArgs());
       if (dialog.open && ticket === modalGeneration && apply(response.draft)) bodyArea.value = draft.body;
     }
 
-    for (const ctrl of [styleSel, tplSel, versionInput, shaInput, modeSel]) {
+    modeSel.onchange = () => {
+      syncModeUi();
+      if (isMaintainer && modeSel.value !== 'close-only') regenerate().catch(fail);
+    };
+    for (const ctrl of [styleSel, tplSel, versionInput, shaInput]) {
       ctrl.onchange = () => regenerate().catch(fail);
     }
+    syncModeUi();
 
-    const isMaintainer = allowedActions.workflowRole === 'maintainer';
     appendNodes(body,
       contextDetails,
       detail.warnings?.length ? el('div', 'pp-notice amber', detail.warnings.join('；')) : null,
       !isMaintainer
-        ? el('div', 'pp-notice info', '当前为外部贡献/审阅模式，仅发表普通评论；代码提交请使用卡片「推送并提 PR」。')
+        ? el('div', 'pp-notice info', allowedActions.close
+          ? `这是你本人提交的 ${ref.kind === 'pr' ? 'PR' : 'Issue'}，可发表评论或直接关闭；代码提交请使用卡片「推送并提 PR / 推送更新」。`
+          : '当前为外部贡献/审阅模式，仅发表普通评论；代码提交请使用卡片「推送并提 PR」。')
         : null,
-      isMaintainer ? el('div', 'pp-grid-2', field('执行动作', modeSel), field('回复风格', styleSel)) : null,
+      isMaintainer
+        ? el('div', 'pp-grid-2', field('执行动作', modeSel), field('回复风格', styleSel))
+        : (allowedActions.close ? field('执行动作', modeSel) : null),
       isMaintainer ? el('div', 'pp-grid-3', field('模板类型', tplSel), field('提交 SHA', shaInput), field('目标版本', versionInput)) : null,
-      field('回复正文', bodyArea),
+      bodyField,
       el('div', 'pp-modal-footer',
         button('取消', () => dialog.close(), 'ghost'),
         isMaintainer ? button('套用模板', regenerate, 'secondary') : null,
-        button('发布回复', async () => {
-          if (!await confirmAction(`确认对 ${ref.repo}#${ref.number} 执行「${modeSel.selectedOptions[0].text}」？`, '确认发布', '取消')) return;
-          await api('/direct-reply', { ...buildArgs(), body: bodyArea.value });
-          draft.request()('');
-          dialog.close();
-          notify('已发布回复', 'success');
-          await refresh();
-        }, 'primary')
+        submitBtn
       )
     );
   }
@@ -1188,7 +1217,7 @@ export function mountPanel(root, host) {
         if (await confirmAction(`重新打开 ${repo}#${number}？`, '重新打开', '取消')) await update('/reopen');
       }, 'ghost'));
     }
-    if (!active) btnRow.append(button('直接回复', () => reply(ref), 'ghost'));
+    if (!active) btnRow.append(button(actions.close ? '回复 / 关闭' : '直接回复', () => reply(ref), 'ghost'));
     article.append(btnRow);
     return article;
   }

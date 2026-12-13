@@ -741,10 +741,11 @@ async function postReplyAndClose({
   const slug = normalizeRepoSlug(repo);
   const num = Number(number);
   const text = String(body || "").trim();
+  const closeOnly = close && !mergePr && !text;
   if (!isValidRepoSlug(slug) || !Number.isInteger(num) || num <= 0) {
     throw new Error(`Invalid item reference: ${repo}#${number}`);
   }
-  if (!text) {
+  if (!text && !closeOnly) {
     throw new Error("Reply body cannot be empty");
   }
   const save = (patch) => {
@@ -758,7 +759,7 @@ async function postReplyAndClose({
     if (!merged.merged) throw new Error("\u5C1A\u672A\u786E\u8BA4\u5408\u5E76\uFF0C\u8BF7\u6838\u67E5\u8FDC\u7AEF");
     save({ merged: true, method: mergeMethod, mergeSha: merged.mergeSha });
   }
-  if (!evidence.commentUrl) {
+  if (!closeOnly && !evidence.commentUrl) {
     if (evidence.commentAttempted) {
       const comments = await pages(`repos/${slug}/issues/${num}/comments?per_page=100`);
       const normalize = (s) => String(s || "").replace(/\r\n/g, "\n").trim();
@@ -784,7 +785,7 @@ async function postReplyAndClose({
     repo: slug,
     kind,
     number: num,
-    commentUrl: evidence.commentUrl,
+    commentUrl: evidence.commentUrl || "",
     action: evidence
   };
 }
@@ -1447,7 +1448,8 @@ function buildPushAndReplyMessage(options) {
 function getAllowedActions({ roleMode, repoMeta, item, task, viewer }) {
   const maintainer = repoMeta?.canPush === true && roleMode !== "contributor";
   const pr = item.kind === "pr";
-  const own = pr && viewer && item.author?.login.toLowerCase() === viewer.toLowerCase();
+  const ownItem = !!viewer && item.author?.login?.toLowerCase() === viewer.toLowerCase();
+  const own = pr && ownItem;
   const workflowRole = maintainer ? "maintainer" : !pr ? "contributor" : own ? "author" : "reviewer";
   const open = item.state === "open";
   const assignees = Array.isArray(item.assignees) ? item.assignees.map((a) => a?.login).filter(Boolean) : [];
@@ -1458,8 +1460,9 @@ function getAllowedActions({ roleMode, repoMeta, item, task, viewer }) {
   return {
     workflowRole,
     assignedToOthers,
+    ownItem,
     comment: !!viewer,
-    close: maintainer && open,
+    close: (maintainer || ownItem) && open,
     mergePr: maintainer && pr && open,
     reopen: maintainer && item.state === "closed" && !item.merged,
     solve: writable,
@@ -1593,7 +1596,7 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
     const suggestedTemplate = templateFor(item, input.template);
     const workflowRole = allowedActions.workflowRole;
     const direct = state.directReplies?.[key({ repo, kind, number, viewer })];
-    const pendingDirect = direct && !direct.done && !directBusy(direct) && workflowRole === "maintainer" ? { mergePr: direct.mergePr, close: direct.close, body: direct.body, mergeMethod: direct.mergeMethod } : null;
+    const pendingDirect = direct && !direct.done && !directBusy(direct) && (workflowRole === "maintainer" || allowedActions.close) ? { mergePr: direct.mergePr, close: direct.close, body: direct.body, mergeMethod: direct.mergeMethod } : null;
     const replyDraft = buildMottyReplyDraft({ ...input, style, item, workflowRole, shortSha: matchedSha, targetVersion, template: suggestedTemplate });
     return {
       ...config(state),
@@ -1885,12 +1888,14 @@ function createGithubIssuesApi({ platform = "agy", store = new PluginStateStore(
     return tasks;
   }
   async function directReplyAndClose(input) {
-    const { body, close = true, mergePr = false, mergeMethod = "squash" } = input;
-    if (findUnfilledPlaceholders(body).length) throw new Error("\u56DE\u590D\u4ECD\u5305\u542B\u672A\u586B\u5199\u7684\u6A21\u677F\u5360\u4F4D\u7B26");
-    if (!body?.trim() || typeof close !== "boolean" || typeof mergePr !== "boolean" || close && mergePr || !["merge", "squash", "rebase"].includes(mergeMethod)) throw new Error("\u56DE\u590D\u5185\u5BB9\u6216\u52A8\u4F5C\u7EC4\u5408\u65E0\u6548");
+    const { body = "", close = true, mergePr = false, mergeMethod = "squash" } = input;
+    const trimmed = String(body || "").trim();
+    const closeOnly = close === true && mergePr === false && !trimmed;
+    if (!closeOnly && findUnfilledPlaceholders(body).length) throw new Error("\u56DE\u590D\u4ECD\u5305\u542B\u672A\u586B\u5199\u7684\u6A21\u677F\u5360\u4F4D\u7B26");
+    if (!trimmed && !closeOnly || typeof close !== "boolean" || typeof mergePr !== "boolean" || close && mergePr || !["merge", "squash", "rebase"].includes(mergeMethod)) throw new Error("\u56DE\u590D\u5185\u5BB9\u6216\u52A8\u4F5C\u7EC4\u5408\u65E0\u6548");
     const { item, allowedActions, viewer, repo, kind, number } = await inspect(input, false);
     const id = key({ ...item, viewer });
-    const hash = createHash("sha256").update(JSON.stringify([body.trim(), close, mergePr, mergeMethod])).digest("hex");
+    const hash = createHash("sha256").update(JSON.stringify([trimmed, close, mergePr, mergeMethod])).digest("hex");
     let evidence;
     store.update((state) => {
       const records = state.directReplies ??= {};

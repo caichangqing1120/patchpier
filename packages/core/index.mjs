@@ -13,7 +13,8 @@ export * from './reply-styles.mjs';
 export function getAllowedActions({ roleMode, repoMeta, item, task, viewer }) {
   const maintainer = repoMeta?.canPush === true && roleMode !== 'contributor';
   const pr = item.kind === 'pr';
-  const own = pr && viewer && item.author?.login.toLowerCase() === viewer.toLowerCase();
+  const ownItem = !!viewer && item.author?.login?.toLowerCase() === viewer.toLowerCase();
+  const own = pr && ownItem;
   const workflowRole = maintainer ? 'maintainer' : !pr ? 'contributor' : own ? 'author' : 'reviewer';
   const open = item.state === 'open';
   const assignees = Array.isArray(item.assignees) ? item.assignees.map(a => a?.login).filter(Boolean) : [];
@@ -21,7 +22,7 @@ export function getAllowedActions({ roleMode, repoMeta, item, task, viewer }) {
   const assignedToOthers = workflowRole === 'contributor' && !pr && assignees.length > 0 && !assignedToMe;
   const writable = open && workflowRole !== 'reviewer' && !assignedToOthers;
   const eligible = writable && !task?.historical && task?.viewer === viewer && task.workflowRole === workflowRole && !!task.sessionId;
-  return { workflowRole, assignedToOthers, comment: !!viewer, close: maintainer && open, mergePr: maintainer && pr && open,
+  return { workflowRole, assignedToOthers, ownItem, comment: !!viewer, close: (maintainer || ownItem) && open, mergePr: maintainer && pr && open,
     reopen: maintainer && item.state === 'closed' && !item.merged, solve: writable, verify: true,
     push: eligible && task.operation === 'solve' && task.status === 'review',
     retry: eligible && task.operation === 'push' && task.status === 'failed' };
@@ -157,7 +158,7 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
     const suggestedTemplate = templateFor(item, input.template);
     const workflowRole = allowedActions.workflowRole;
     const direct = state.directReplies?.[key({ repo, kind, number, viewer })];
-    const pendingDirect = direct && !direct.done && !directBusy(direct) && workflowRole === 'maintainer'
+    const pendingDirect = direct && !direct.done && !directBusy(direct) && (workflowRole === 'maintainer' || allowedActions.close)
       ? { mergePr: direct.mergePr, close: direct.close, body: direct.body, mergeMethod: direct.mergeMethod } : null;
     const replyDraft = buildMottyReplyDraft({ ...input, style, item, workflowRole, shortSha: matchedSha, targetVersion, template: suggestedTemplate });
     return { ...config(state), repo, kind, number, viewer, task, allowedActions, pendingDirect, workflowRole, binding, localPath, gitInfo,
@@ -406,13 +407,15 @@ export function createGithubIssuesApi({ platform = 'agy', store = new PluginStat
   }
 
   async function directReplyAndClose(input) {
-    const { body, close = true, mergePr = false, mergeMethod = 'squash' } = input;
-    if (findUnfilledPlaceholders(body).length) throw new Error('回复仍包含未填写的模板占位符');
-    if (!body?.trim() || typeof close !== 'boolean' || typeof mergePr !== 'boolean' || (close && mergePr) ||
+    const { body = '', close = true, mergePr = false, mergeMethod = 'squash' } = input;
+    const trimmed = String(body || '').trim();
+    const closeOnly = close === true && mergePr === false && !trimmed;
+    if (!closeOnly && findUnfilledPlaceholders(body).length) throw new Error('回复仍包含未填写的模板占位符');
+    if ((!trimmed && !closeOnly) || typeof close !== 'boolean' || typeof mergePr !== 'boolean' || (close && mergePr) ||
         !['merge', 'squash', 'rebase'].includes(mergeMethod)) throw new Error('回复内容或动作组合无效');
     const { item, allowedActions, viewer, repo, kind, number } = await inspect(input, false);
     const id = key({ ...item, viewer });
-    const hash = createHash('sha256').update(JSON.stringify([body.trim(), close, mergePr, mergeMethod])).digest('hex');
+    const hash = createHash('sha256').update(JSON.stringify([trimmed, close, mergePr, mergeMethod])).digest('hex');
     let evidence;
     store.update(state => {
       const records = state.directReplies ??= {};

@@ -1002,3 +1002,34 @@ test('filter=mine queries GitHub search/issues with involves:viewer across repos
   const fallback = await api.listItems({ repos: ['a/b'], kind: 'issue', filter: 'mine' });
   assert.equal(Array.isArray(fallback.items), true);
 });
+
+test('External contributor can close own open issue or PR (with or without comment) but cannot merge or close others', async (context) => {
+  const { api, set, repo, calls } = setup(context);
+  set({
+    'repos/a/b': { ...repo, permissions: { push: false } },
+    'repos/a/b/issues/1': { number: 1, title: 'My own issue', state: 'open', user: { login: 'tester' }, assignees: [], labels: [], body: '' },
+    'repos/a/b/pulls/2': { ...pull, user: { login: 'tester' }, state: 'open', merged: false },
+  });
+  await api.updateRepoConfig({ repo: 'a/b', roleMode: 'contributor' });
+
+  const ownIssue = await api.getDetail(ref);
+  assert.equal(ownIssue.allowedActions.close, true);
+  assert.equal(ownIssue.allowedActions.mergePr, false);
+
+  // Direct close without comment on own issue
+  const closedIssue = await api.directReplyAndClose({ ...ref, body: '', close: true });
+  assert.equal(closedIssue.task.status, 'closed');
+  assert.ok(calls().some(args => args.includes('issue') && args.includes('close')));
+
+  // Own PR can also be closed directly, but still cannot be merged
+  const ownPr = await api.getDetail({ repo: 'a/b', kind: 'pr', number: 2 });
+  assert.equal(ownPr.allowedActions.close, true);
+  assert.equal(ownPr.allowedActions.mergePr, false);
+  await assert.rejects(api.directReplyAndClose({ repo: 'a/b', kind: 'pr', number: 2, body: 'merge', close: false, mergePr: true }), /权限/);
+  const closedPr = await api.directReplyAndClose({ repo: 'a/b', kind: 'pr', number: 2, body: '', close: true });
+  assert.equal(closedPr.task.status, 'closed');
+  assert.ok(calls().some(args => args.includes('pr') && args.includes('close')));
+
+  // Comment-only still rejects empty body
+  await assert.rejects(api.directReplyAndClose({ repo: 'a/b', kind: 'pr', number: 2, body: '', close: false }), /无效/);
+});
