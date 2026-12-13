@@ -16,7 +16,7 @@ import {
   buildPushAndReplyMessage,
   buildSolvePrompt,
   buildVerifyPrompt,
-  createGithubIssuesApi,
+  createPatchPierApi,
   findUnfilledPlaceholders,
   inferIssueCategory,
   normalizeRepoSlug,
@@ -67,7 +67,7 @@ test('P0-1 concurrent processes merge latest state via env path', async (context
   const path = join(temp(context), 'shared.json');
   await Promise.all(Array.from({ length: 5 }, (_, index) => promisify(execFile)(process.execPath, ['--input-type=module', '-e',
     `import {PluginStateStore} from './packages/core/state.mjs'; const store=new PluginStateStore(); for(let num=0;num<8;num++)store.addRepo('a/${index}-'+num)`],
-  { env: { ...process.env, GITHUB_ISSUES_STATE_PATH: path } })));
+  { env: { ...process.env, PATCHPIER_STATE_PATH: path } })));
   assert.equal(new PluginStateStore(path).load().repos.length, 40);
   assert.equal(existsSync(path), false);
 });
@@ -94,7 +94,7 @@ async function agyHost(context) {
       sendMessage(sessionId, message, { projectId }) { sent.push({sessionId, projectId}); return {ok:true}; }
       startConversation(){return {id:'unwanted-duplicate'}} async run(){}
     }`);
-  for (const file of ['main.mjs', 'core.bundle.mjs']) copyFileSync(join('packages/agy-plugin/sidecars/github_issues', file), join(dir, file));
+  for (const file of ['main.mjs', 'core.bundle.mjs']) copyFileSync(join('plugins/antigravity/sidecars/patchpier', file), join(dir, file));
   await import(pathToFileURL(join(dir, 'main.mjs')));
   return import(pathToFileURL(join(sdk, 'index.js')));
 }
@@ -102,13 +102,13 @@ async function agyHost(context) {
 test('AGY and DSH bundles expose the same guarded routes; ambiguous AGY creation cannot start two sessions', async context => {
   const mock = fixture(context, true);
   const { routes } = await agyHost(context);
-  const dsh = await import('../packages/dsh-plugin/bundle/host.js');
+  const dsh = await import('../plugins/dsh/bundle/host.js');
   let prefix;
   dsh.apply({ effect: run => run(), webServer: { register: value => { prefix = value; } } });
-  assert.equal(prefix.path, '/github-issues/api');
+  assert.equal(prefix.path, '/patchpier/api');
   async function post(path, data = {}) {
     const request = Object.assign(Readable.from([Buffer.from(JSON.stringify(data))]), {
-      method: 'POST', url: prefix.path + path, headers: { 'x-github-issues-ui': '1' },
+      method: 'POST', url: prefix.path + path, headers: { 'x-patchpier-ui': '1' },
     });
     const response = { setHeader() {}, end(body) { this.data = JSON.parse(body); } };
     await prefix.handler(request, response);
@@ -160,7 +160,7 @@ test('AGY rejects an unbound local project and resumes the original session afte
   assert.deepEqual(sent, [{ sessionId: 'sessionB', projectId: 'projectB' }]);
 });
 test('U5 drafts isolate accounts and kinds and reject stale async replacements', async () => {
-  const { draftStore } = await import('../packages/agy-plugin/sidecars/github_issues/web/panel.mjs');
+  const { draftStore } = await import('../packages/ui/panel.mjs');
   const drafts = draftStore();
   const first = drafts.open('tester', ref);
   const stale = first.request();
@@ -181,7 +181,7 @@ const pull = { number: 2, state: 'open', html_url: 'https://github.com/a/b/pull/
 function setup(context, hostHooks = {}) {
   const mock = fixture(context, true);
   const dir = repository(temp(context));
-  const api = createGithubIssuesApi({ hostHooks });
+  const api = createPatchPierApi({ hostHooks });
   api.store.addRepo('a/b', { localPath: dir });
   return { ...mock, api, dir };
 }
@@ -621,7 +621,7 @@ test('P0-2 legacy review cannot authorize push', async (context) => {
     store.upsertTask('agy', 't8y2/motty', 'issue', 1528, { status: 'review', sessionId: 'conv-1528' });
 
     const sent = [];
-    const api = createGithubIssuesApi({
+    const api = createPatchPierApi({
       platform: 'agy',
       store,
       hostHooks: {
@@ -670,7 +670,7 @@ test('directReplyAndClose blocks unfilled template placeholders and buildVerifyP
   const dir = mkdtempSync(join(tmpdir(), 'ghip-guard-'));
   try {
     const store = new PluginStateStore(join(dir, 'state.json'));
-    const api = createGithubIssuesApi({ platform: 'agy', store });
+    const api = createPatchPierApi({ platform: 'agy', store });
 
     const draft = buildMottyReplyDraft({
       item: { kind: 'issue', number: 113, title: 'Rendered Markdown' },
@@ -711,7 +711,7 @@ test('Red-Team: cross-platform concurrency lock blocks duplicate push/direct rep
     resolveSessionStates: async () => ({ 'agy-s1': { state: 'stopped' } }),
     sendSessionMessage: async () => ({ ok: true }),
   });
-  const dsh = createGithubIssuesApi({ platform: 'dsh', store: agy.store });
+  const dsh = createPatchPierApi({ platform: 'dsh', store: agy.store });
   const { task } = await agy.startSolve(ref);
   await assert.rejects(dsh.startSolve(ref), /其他端已有动作进行中/);
   await assert.rejects(dsh.directReplyAndClose({ ...ref, body: 'duplicate', close: false }), /其他端已有动作进行中/);
@@ -775,7 +775,7 @@ test('Red-Team: dead-process orphan lock is safely reclaimed while live lock sti
 });
 
 test('Repo fuzzy search matches subsequences locally and queries GitHub search/repositories safely', async (context) => {
-  const { fuzzyScoreRepo } = await import('../packages/agy-plugin/sidecars/github_issues/web/panel.mjs');
+  const { fuzzyScoreRepo } = await import('../packages/ui/panel.mjs');
   assert.ok(fuzzyScoreRepo('caichangqing1120/patchpier', 'pp') > 0);
   assert.ok(fuzzyScoreRepo('caichangqing1120/markstack', 'mkst') > 0);
   assert.ok(fuzzyScoreRepo('caichangqing1120/patchpier', 'patch') > fuzzyScoreRepo('caichangqing1120/patchpier', 'pp'));
@@ -883,7 +883,7 @@ test('Prompts omit reply contract for contributor/verify, send single template f
   set({ 'repos/a/b': { ...repo, permissions: { push: false } } });
   await api.updateRepoConfig({ repo: 'a/b', roleMode: 'contributor' });
   const contrib = await api.startSolve(ref);
-  assert.doesNotMatch(contrib.prompt, /【当前回复风格契约】|下个版本|need-info|ghip_report_stage_done|bodyPreview|avatarUrl/);
+  assert.doesNotMatch(contrib.prompt, /【当前回复风格契约】|下个版本|need-info|patchpier_report_stage_done|bodyPreview|avatarUrl/);
   assert.match(contrib.prompt, /外部贡献要求/);
   assert.match(contrib.prompt, /CONTRIBUTING\.md/);
   assert.equal((contrib.prompt.match(/PULL_REQUEST_TEMPLATE\.md/gi) || []).length, 1);
@@ -902,12 +902,12 @@ test('Prompts omit reply contract for contributor/verify, send single template f
   });
   assert.doesNotMatch(pushMsg, /【当前回复风格契约】|下个版本/);
 
-  // Codex platform retains ghip_report_stage_done callback
+  // Codex platform retains patchpier_report_stage_done callback
   const codexStore = new PluginStateStore(join(temp(context), 'codex-state.json'));
   codexStore.addRepo('a/b', { localPath: dir });
-  const codexApi = createGithubIssuesApi({ platform: 'codex', store: codexStore, hostHooks: { async startSolveSession() { return { ok: true, sessionId: 'c1' }; } } });
+  const codexApi = createPatchPierApi({ platform: 'codex', store: codexStore, hostHooks: { async startSolveSession() { return { ok: true, sessionId: 'c1' }; } } });
   const codexStart = await codexApi.startVerify(ref);
-  assert.match(codexStart.prompt, /ghip_report_stage_done/);
+  assert.match(codexStart.prompt, /patchpier_report_stage_done/);
 });
 
 test('listItems preserves all persisted repos and searchRepos persists recentRemoteRepos across restarts', async (context) => {
@@ -978,7 +978,7 @@ test('Contributor cannot solve an issue already assigned to others, while self-a
 });
 
 test('DSH client bundle exports slots injection and renders main slot safely with or without props', () => {
-  const code = readFileSync('packages/dsh-plugin/bundle/client.js', 'utf8');
+  const code = readFileSync('plugins/dsh/bundle/client.js', 'utf8');
   let loaded;
   const prevWindow = globalThis.window;
   globalThis.window = { __ModuleLoader__: { load(m) { loaded = m; } } };
@@ -1029,7 +1029,7 @@ test('DSH subscribes when sessions arrive after mount, releases them and support
     reports.push(JSON.parse(request.body));
     return Response.json({ ok: true });
   };
-  const source = readFileSync('packages/dsh-plugin/src/client.jsx', 'utf8');
+  const source = readFileSync('plugins/dsh/src/client.jsx', 'utf8');
   const { code } = transformSync(source, { loader: 'jsx', format: 'cjs' });
   const client = { exports: {} };
   new Function('module', 'require', 'document', 'fetch', code)(client, requireMock, { createElement: () => ({}) }, fetchMock);
@@ -1061,7 +1061,7 @@ test('DSH subscribes when sessions arrive after mount, releases them and support
   assert.deepEqual(reports, [{ ...result(task), sessionId: 'session' }]);
   inject('sidebarRight', { openTab: name => { opened = name; } });
   panel.dock();
-  assert.equal(opened, 'github-issues');
+  assert.equal(opened, 'patchpier');
   dispose();
   reloaded();
   assert.equal(listeners.size, 0);
@@ -1070,7 +1070,7 @@ test('DSH subscribes when sessions arrive after mount, releases them and support
 test('PluginStateStore remembers and resolves Antigravity projects by localPath while ignoring sidecar projectId', (context) => {
   const store = new PluginStateStore(join(temp(context), 'agy-proj.json'));
   store.rememberAgyProject(['file:///tmp/workspace/viva'], 'proj-viva-1');
-  store.rememberAgyProject(['/tmp/workspace/viva'], 'github-issues/github_issues');
+  store.rememberAgyProject(['/tmp/workspace/viva'], 'patchpier/patchpier');
   assert.equal(store.resolveAgyProject('/tmp/workspace/viva'), 'proj-viva-1');
   assert.equal(store.resolveAgyProject('/tmp/workspace/viva/sub/pkg'), 'proj-viva-1');
   assert.equal(store.resolveAgyProject('/tmp/workspace/other'), '');
@@ -1167,4 +1167,37 @@ test('External contributor can close own open issue or PR (with or without comme
 
   // Comment-only still rejects empty body
   await assert.rejects(api.directReplyAndClose({ repo: 'a/b', kind: 'pr', number: 2, body: '', close: false }), /无效/);
+});
+
+test('filter=unclaimed returns unassigned and self-assigned open issues while excluding issues assigned to others', async (context) => {
+  const { api, set, repo } = setup(context);
+  const unassigned = {
+    number: 10, title: 'Fresh issue', state: 'open', html_url: 'https://github.com/a/b/issues/10',
+    repository_url: 'https://api.github.com/repos/a/b', user: { login: 'other' }, assignees: [],
+    labels: [], comments: 0, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-03T00:00:00Z', body: '',
+  };
+  const selfAssigned = {
+    number: 11, title: 'Self claimed', state: 'open', html_url: 'https://github.com/a/b/issues/11',
+    repository_url: 'https://api.github.com/repos/a/b', user: { login: 'other' }, assignees: [{ login: 'tester' }],
+    labels: [], comments: 0, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-02T00:00:00Z', body: '',
+  };
+  const otherAssigned = {
+    number: 12, title: 'Taken by alice', state: 'open', html_url: 'https://github.com/a/b/issues/12',
+    repository_url: 'https://api.github.com/repos/a/b', user: { login: 'other' }, assignees: [{ login: 'alice' }],
+    labels: [], comments: 0, created_at: '2026-12-01T00:00:00Z', updated_at: '2026-12-04T00:00:00Z', body: '',
+  };
+  set({
+    'repos/a/b': { ...repo, permissions: { push: false } },
+    'search/issues': { items: [unassigned, selfAssigned, otherAssigned] },
+    'repos/a/b/issues': [unassigned, selfAssigned, otherAssigned],
+  });
+
+  const viaSearch = await api.listItems({ repos: ['a/b'], kind: 'issue', filter: 'unclaimed' });
+  assert.deepEqual(viaSearch.items.map(i => i.number), [10, 11]);
+  assert.ok(viaSearch.items.every(i => i.allowedActions.solve === true));
+
+  // Fallback to REST still excludes issues assigned to others
+  set({ 'search/issues': { error: 'HTTP 403 rate limit' } });
+  const viaFallback = await api.listItems({ repos: ['a/b'], kind: 'issue', filter: 'unclaimed' });
+  assert.deepEqual(viaFallback.items.map(i => i.number), [10, 11]);
 });

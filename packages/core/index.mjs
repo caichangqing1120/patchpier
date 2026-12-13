@@ -44,7 +44,7 @@ function config(state) {
 function callback(task) {
   if (task.platform !== 'codex') return '';
   const { taskId, runId, repo, kind, number, operation } = task;
-  return `\n阶段结束时通过 ghip_report_stage_done 上报本阶段结果，参数 ${JSON.stringify({ taskId, runId, repo, kind, number, operation })}，附 outcome=succeeded/failed/cancelled/unknown 和实际 prUrl 或 error。不得代替下一阶段授权。`;
+  return `\n阶段结束时通过 patchpier_report_stage_done 上报本阶段结果，参数 ${JSON.stringify({ taskId, runId, repo, kind, number, operation })}，附 outcome=succeeded/failed/cancelled/unknown 和实际 prUrl 或 error。不得代替下一阶段授权。`;
 }
 
 async function remoteFacts(task, prUrl) {
@@ -109,7 +109,7 @@ function assertNoCrossPlatformConflict(state, target, targetHost, currentKey) {
   }
 }
 
-export function createGithubIssuesApi({ platform = 'agy', store = new PluginStateStore(), hostHooks = {} } = {}) {
+export function createPatchPierApi({ platform = 'agy', store = new PluginStateStore(), hostHooks = {} } = {}) {
   const key = task => makeTaskKey(platform, task.repo, task.kind, task.number, task.viewer, host);
   async function identity(input = {}, { fresh = true } = {}) {
     const auth = await gh.checkGhAuth(fresh);

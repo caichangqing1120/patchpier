@@ -16,10 +16,10 @@ function normalizeFsPath(raw) {
 
 function isRealAgyProjectId(id) {
   const s = String(id || '').trim();
-  return !!s && !/^github-issues\/github_issues$/i.test(s);
+  return !!s && !/^patchpier\/patchpier$/i.test(s);
 }
 
-export const DEFAULT_STATE_PATH = join(homedir(), '.config', 'github-issue-pilot', 'state.json');
+export const DEFAULT_STATE_PATH = join(homedir(), '.config', 'patchpier', 'state.json');
 const defaults = { roleMode: 'auto', replyStyleId: '', forkRepo: '' };
 
 export function makeTaskKey(platform, repo, kind, number, viewer = '', host = 'github.com') {
@@ -62,7 +62,7 @@ function slugOf(input) {
 }
 
 export class PluginStateStore {
-  constructor(path = process.env.GITHUB_ISSUES_STATE_PATH || DEFAULT_STATE_PATH, { lockTimeout = 2000 } = {}) {
+  constructor(path = process.env.PATCHPIER_STATE_PATH || DEFAULT_STATE_PATH, { lockTimeout = 2000 } = {}) {
     this.legacyPath = path;
     const ext = extname(path);
     this.filePath = path.slice(0, path.length - ext.length) + '.v2' + ext;

@@ -1,0 +1,2 @@
+@import '../../../../packages/ui/styles.css';
+body { font-family: var(--font-sans, system-ui); }

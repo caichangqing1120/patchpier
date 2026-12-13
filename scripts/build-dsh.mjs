@@ -7,9 +7,9 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const DSH_SRC = path.join(ROOT, 'packages/dsh-plugin/src');
-const BUNDLE_DIR = path.join(ROOT, 'packages/dsh-plugin/bundle');
-const CLIENT_ID = 'dsh-github-issues';
+const DSH_SRC = path.join(ROOT, 'plugins/dsh/src');
+const BUNDLE_DIR = path.join(ROOT, 'plugins/dsh/bundle');
+const CLIENT_ID = 'dsh-patchpier';
 
 function wrapClient(body) {
   return `window.__ModuleLoader__.load({
@@ -36,30 +36,6 @@ function syntaxCheck(file, label) {
 async function main() {
   const hostOut = path.join(BUNDLE_DIR, 'host.js');
   const clientOut = path.join(BUNDLE_DIR, 'client.js');
-  const agyCoreOut = path.join(ROOT, 'packages/agy-plugin/sidecars/github_issues/core.bundle.mjs');
-  const agyWebOut = path.join(ROOT, 'packages/agy-plugin/sidecars/github_issues/web/app.js');
-
-  await build({
-    entryPoints: [path.join(ROOT, 'packages/agy-plugin/sidecars/github_issues/web/agy-entry.mjs')],
-    bundle: true,
-    platform: 'browser',
-    format: 'iife',
-    target: 'es2020',
-    outfile: agyWebOut,
-    logLevel: 'warning',
-    absWorkingDir: ROOT,
-  });
-
-  await build({
-    entryPoints: [path.join(ROOT, 'packages/core/index.mjs')],
-    bundle: true,
-    platform: 'node',
-    format: 'esm',
-    target: 'node20',
-    outfile: agyCoreOut,
-    logLevel: 'warning',
-    absWorkingDir: ROOT,
-  });
 
   await build({
     entryPoints: [path.join(DSH_SRC, 'host.mjs')],
@@ -72,7 +48,7 @@ async function main() {
     absWorkingDir: ROOT,
   });
 
-  const tmp = await mkdtemp(path.join(tmpdir(), 'dsh-ghip-'));
+  const tmp = await mkdtemp(path.join(tmpdir(), 'dsh-patchpier-'));
   try {
     const clientBody = path.join(tmp, 'client-body.cjs');
     await build({
@@ -97,13 +73,9 @@ async function main() {
     await rm(tmp, { recursive: true, force: true });
   }
 
-  syntaxCheck(agyCoreOut, 'core.bundle.mjs');
-  syntaxCheck(path.join(path.dirname(agyCoreOut), 'main.mjs'), 'AGY sidecar');
-  syntaxCheck(path.join(path.dirname(agyCoreOut), 'web/app.js'), 'AGY panel');
   syntaxCheck(hostOut, 'host.js');
   syntaxCheck(clientOut, 'client.js');
 
-  // Verify host.js exports apply & inject
   const hostMod = await import(`${pathToFileURL(hostOut).href}?v=${Date.now()}`);
   if (typeof hostMod.apply !== 'function' || !Array.isArray(hostMod.inject)) {
     throw new Error('host.js must export apply() and inject[]');
@@ -113,8 +85,7 @@ async function main() {
     throw new Error('client.js must export inject = ["slots"]');
   }
 
-  console.log(`Built ${CLIENT_ID} & agy core bundle successfully:`);
-  console.log(`  agy core  -> ${agyCoreOut}`);
+  console.log(`Built ${CLIENT_ID} successfully:`);
   console.log(`  host.js   -> ${hostOut}`);
   console.log(`  client.js -> ${clientOut}`);
 }

@@ -4,14 +4,14 @@ import { mkdir, readFile, writeFile, copyFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 
-const root = fileURLToPath(new URL('../packages/codex-plugin/', import.meta.url));
+const root = fileURLToPath(new URL('../plugins/codex/', import.meta.url));
 const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url)));
 const ui = { displayName: 'PatchPier', shortDescription: 'From issue to shipped.', logo: './assets/logo.svg' };
 const metadata = { name: pkg.name, version: pkg.version, description: pkg.description, skills: './skills/' };
 const mcp = { mcpServers: { [pkg.name]: { type: 'stdio', command: 'node', args: ['${PLUGIN_ROOT}/dist/server.mjs'], cwd: '${PLUGIN_ROOT}' } } };
 await mkdir(join(root, '.codex-plugin'), { recursive: true });
-await mkdir(join(root, 'skills/github-issue-workflow'), { recursive: true });
-await copyFile(join(root, '../agy-plugin/skills/github-issue-workflow/SKILL.md'), join(root, 'skills/github-issue-workflow/SKILL.md'));
+await mkdir(join(root, 'skills/patchpier'), { recursive: true });
+await copyFile(join(root, '../antigravity/skills/patchpier/SKILL.md'), join(root, 'skills/patchpier/SKILL.md'));
 for (const [file, data] of Object.entries({
   'plugin.json': { ...metadata, extensions: { 'com.openai': { interface: ui } }, mcpServers: './mcp.json' },
   '.codex-plugin/plugin.json': { ...metadata, interface: ui, mcpServers: './.mcp.json' },

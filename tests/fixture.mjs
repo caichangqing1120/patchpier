@@ -20,7 +20,7 @@ export function repository(dir, origin = 'a/b') {
 
 export function fixture(context, local = false) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'pier-')));
-  const env = { HOME: home, PATH: `${home}:${process.env.PATH}`, GITHUB_ISSUES_STATE_PATH: join(home, 'state.json'),
+  const env = { HOME: home, PATH: `${home}:${process.env.PATH}`, PATCHPIER_STATE_PATH: join(home, 'state.json'),
     GH_CONFIG_DIR: home, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', MOCK_HOME: home };
   const before = { ...process.env };
   if (local) Object.assign(process.env, env);

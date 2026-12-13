@@ -557,6 +557,11 @@ export async function listRepoItems({ repo, kind = 'issue', filter = 'open', per
       item.author.login.toLowerCase() === me ||
       item.assignees.some((a) => a.login.toLowerCase() === me)
     );
+  } else if (filter === 'unclaimed' && kind === 'issue') {
+    const me = (viewer || '').toLowerCase();
+    items = items.filter((item) =>
+      (item.assignees || []).every((a) => me && a.login.toLowerCase() === me)
+    );
   }
 
   const needle = String(search || '').trim().toLowerCase();
@@ -578,14 +583,30 @@ export async function listRepoItems({ repo, kind = 'issue', filter = 'open', per
   return { repo: slug, kind, filter, viewer, items };
 }
 
-async function listMineItemsViaSearch({ repos, kind, viewer, search }) {
+async function listItemsViaSearch({ repos, kind, filter, viewer, search, perPage = 40 }) {
   const repoByLower = new Map(repos.map((r) => [r.toLowerCase(), r]));
   const typeToken = kind === 'pr' ? 'is:pr' : 'is:issue';
   const chunks = [];
   for (let i = 0; i < repos.length; i += 8) chunks.push(repos.slice(i, i + 8));
 
+  const isUnclaimed = filter === 'unclaimed' && kind === 'issue';
+  const me = (viewer || '').toLowerCase();
+  const limit = Math.max(20, Math.min(100, Number(perPage) || 40));
+
   const results = await Promise.allSettled(chunks.map(async (chunk) => {
-    const q = `${chunk.map((r) => `repo:${r}`).join(' ')} ${typeToken} is:open involves:${viewer}`;
+    const scope = chunk.map((r) => `repo:${r}`).join(' ');
+    if (isUnclaimed) {
+      const queries = [`${scope} is:issue is:open no:assignee`];
+      if (viewer) queries.push(`${scope} is:issue is:open assignee:${viewer}`);
+      const responses = await Promise.all(queries.map((q) =>
+        runGhJson(['api', '-X', 'GET', 'search/issues', '-f', `q=${q}`, '-f', 'sort=updated', '-f', 'order=desc', '-f', `per_page=${limit}`])
+      ));
+      if (responses.some(page => !Array.isArray(page?.items))) throw new Error('GitHub 搜索响应无效');
+      const rows = responses.flatMap(page => page.items);
+      const incomplete = responses.some(page => page.incomplete_results);
+      return { rows, incomplete };
+    }
+    const q = `${scope} ${typeToken} is:open involves:${viewer}`;
     const responses = await pages('-X', 'GET', 'search/issues', '-f', `q=${q}`, '-f', 'sort=updated', '-f', 'order=desc', '-f', 'per_page=100');
     if (!responses.length || responses.some(page => !Array.isArray(page?.items))) throw new Error('GitHub 搜索响应无效');
     const rows = responses.flatMap(page => page.items);
@@ -597,11 +618,12 @@ async function listMineItemsViaSearch({ repos, kind, viewer, search }) {
   const errors = [];
   const fallback = [];
   let items = [];
+  const label = isUnclaimed ? '「可认领」' : '「我的」';
   for (const [index, result] of results.entries()) {
     const chunk = chunks[index];
     if (result.status === 'rejected') {
       fallback.push(...chunk);
-      errors.push({ repo: chunk.join(', '), error: `「我的」搜索失败，结果不完整，仅显示最近创建或指派给我的条目。${result.reason.message}` });
+      errors.push({ repo: chunk.join(', '), error: `${label}搜索失败，结果不完整，已降级为最近条目过滤。${result.reason.message}` });
       continue;
     }
     if (result.value.incomplete) errors.push({ repo: chunk.join(', '), error: 'GitHub 搜索结果不完整，请缩小仓库范围或稍后刷新' });
@@ -611,6 +633,7 @@ async function listMineItemsViaSearch({ repos, kind, viewer, search }) {
       const slug = repoByLower.get(rawSlug.toLowerCase()) || rawSlug;
       if (!slug || !repoByLower.has(slug.toLowerCase())) continue;
       const mapped = kind === 'pr' ? mapPrItem(raw, slug) : mapIssueItem(raw, slug);
+      if (isUnclaimed && !(mapped.assignees || []).every((a) => me && a.login.toLowerCase() === me)) continue;
       const key = `${mapped.repo.toLowerCase()}#${mapped.number}`;
       if (seen.has(key)) continue;
       seen.add(key);
@@ -644,8 +667,9 @@ export async function listMultiRepoItems({ repos = [], kind = 'issue', filter = 
     return { repos: [], kind, filter, viewer, items: [], errors: [] };
   }
 
-  const { items, errors, fallback } = filter === 'mine' && viewer
-    ? await listMineItemsViaSearch({ repos: uniqueRepos, kind, viewer, search })
+  const useSearch = (filter === 'mine' && viewer) || (filter === 'unclaimed' && kind === 'issue');
+  const { items, errors, fallback } = useSearch
+    ? await listItemsViaSearch({ repos: uniqueRepos, kind, filter, viewer, search, perPage })
     : { items: [], errors: [], fallback: uniqueRepos };
 
   const perRepoLimit = uniqueRepos.length === 1 ? perPage : Math.max(15, Math.min(40, Math.ceil((Number(perPage) || 40) / Math.min(uniqueRepos.length, 3)) + 10));

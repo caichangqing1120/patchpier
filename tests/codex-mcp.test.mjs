@@ -7,9 +7,9 @@ import { createInterface } from 'node:readline';
 import test from 'node:test';
 import { fixture } from './fixture.mjs';
 
-const root = resolve('packages/codex-plugin');
+const root = resolve('plugins/codex');
 const json = file => JSON.parse(readFileSync(join(root, file), 'utf8'));
-const uri = 'ui://github-issues/panel.html';
+const uri = 'ui://patchpier/panel.html';
 
 for (const legacy of [false, true]) test(`C0 ${legacy ? 'compatibility' : 'root'} stdio outside plugin, App visibility and callback isolation`, { timeout: 20000 }, async context => {
   const mock = fixture(context);
@@ -53,8 +53,8 @@ for (const legacy of [false, true]) test(`C0 ${legacy ? 'compatibility' : 'root'
   child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
   const { tools } = await rpc('tools/list', {});
   const visible = tools.filter(tool => !tool._meta?.ui?.visibility);
-  assert.deepEqual(visible.map(tool => tool.name).sort(), ['ghip_fetch_item_context', 'ghip_report_stage_done', 'open_github_issues_panel']);
-  const open = visible.find(tool => tool.name === 'open_github_issues_panel');
+  assert.deepEqual(visible.map(tool => tool.name).sort(), ['open_patchpier_panel', 'patchpier_fetch_item_context', 'patchpier_report_stage_done']);
+  const open = visible.find(tool => tool.name === 'open_patchpier_panel');
   assert.equal(open._meta.ui.resourceUri, uri);
   assert.deepEqual(open._meta['openai/ui'].entrypoints, [{ type: 'global' }, { type: 'thread' }]);
   assert.deepEqual(open._meta['com.google.antigravity/ui'].entrypoints, [{ type: 'aux_pane' }, { type: 'global' }]);
@@ -64,21 +64,21 @@ for (const legacy of [false, true]) test(`C0 ${legacy ? 'compatibility' : 'root'
   assert.equal(html.mimeType, 'text/html;profile=mcp-app');
   assert.match(html.text, /PatchPier/);
   assert.doesNotMatch(html.text, /<script[^>]*\bsrc=|<link[^>]*href=/i);
-  assert.equal((await call('ghip_styles_list')).structuredContent.defaultReplyStyleId, 'motty');
+  assert.equal((await call('patchpier_styles_list')).structuredContent.defaultReplyStyleId, 'motty');
   const ref = { repo: 'a/b', kind: 'issue', number: 1 };
-  await call('ghip_repos_config', { ...ref, roleMode: 'contributor' });
-  assert.ok((await call('ghip_direct_reply', { ...ref, body: 'message', close: true })).isError);
-  const prepared = await call('ghip_verify', ref);
+  await call('patchpier_repos_config', { ...ref, roleMode: 'contributor' });
+  assert.ok((await call('patchpier_direct_reply', { ...ref, body: 'message', close: true })).isError);
+  const prepared = await call('patchpier_verify', ref);
   const { taskId, runId } = prepared.structuredContent.task;
   const result = { ...ref, taskId, runId, outcome: 'succeeded', operation: 'verify' };
   for (const patch of [{ operation: 'push' }, { runId: 'stale' }, { number: 2 }, { stage: 'closed' }]) {
-    assert.ok((await call('ghip_report_stage_done', { ...result, ...patch })).isError);
+    assert.ok((await call('patchpier_report_stage_done', { ...result, ...patch })).isError);
   }
-  for (let count = 0; count < 2; count++) assert.equal((await call('ghip_report_stage_done', { ...result, sessionId: 'spoofed-by-model' })).structuredContent.task.status, 'review');
-  const ack = await call('ghip_tasks_dispatch_ack', { taskId, runId, sessionId: 'thread', delivered: true });
+  for (let count = 0; count < 2; count++) assert.equal((await call('patchpier_report_stage_done', { ...result, sessionId: 'spoofed-by-model' })).structuredContent.task.status, 'review');
+  const ack = await call('patchpier_tasks_dispatch_ack', { taskId, runId, sessionId: 'thread', delivered: true });
   assert.equal(ack.structuredContent.task.status, 'review');
   assert.equal(ack.structuredContent.task.sessionId, 'thread');
-  assert.ok((await call('ghip_push_reply', { ...ref, taskId, runId })).isError);
+  assert.ok((await call('patchpier_push_reply', { ...ref, taskId, runId })).isError);
   assert.ok(mock.calls().every(args => !args.includes('POST') && args[0] === 'api'));
   child.stdin.end();
   assert.equal((await exit)[0], 0, stderr);
@@ -92,7 +92,7 @@ for (const [label, capabilities, target, delivered] of [
   ['absent', {}, 'new', false],
   ['rejected', { message: { text: true } }, 'new', false],
 ]) test(`C0-UI host messaging: ${label}`, async () => {
-  const { sendPrompt } = await import('../packages/codex-plugin/src/ui/message.js');
+  const { sendPrompt } = await import('../plugins/codex/src/ui/message.js');
   const copies = [];
   const messages = [];
   const app = { getHostCapabilities: () => capabilities, async sendMessage(payload) {
