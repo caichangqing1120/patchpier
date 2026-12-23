@@ -45,7 +45,8 @@ function config(state) {
 function callback(task) {
   if (task.platform !== 'codex') return '';
   const { taskId, runId, repo, kind, number, operation } = task;
-  return `\n阶段结束时通过 patchpier_report_stage_done 上报本阶段结果，参数 ${JSON.stringify({ taskId, runId, repo, kind, number, operation })}，附 outcome=succeeded/failed/cancelled/unknown 和实际 prUrl 或 error。不得代替下一阶段授权。`;
+  const stage = operation === 'solve' || operation === 'verify' ? 'review' : kind === 'issue' && task.workflowRole === 'maintainer' ? 'closed' : 'pr_submitted';
+  return `\n阶段结束时通过 patchpier_report_stage_done 上报本阶段结果，参数 ${JSON.stringify({ taskId, runId, repo, kind, number, operation })}，附 outcome=succeeded/failed/cancelled/unknown、stage=${stage}（维护者 Issue 的旧会话也兼容 stage=review）和实际 prUrl 或 error。不得代替下一阶段授权。`;
 }
 
 async function remoteFacts(task, prUrl) {
@@ -73,6 +74,37 @@ async function remoteFacts(task, prUrl) {
   const submitted = task.workflowRole === 'contributor' || (task.workflowRole === 'author' && pr.headSha !== task.originalHeadSha);
   return { ...facts, prNumber: number, prUrl: pr.url, headSha: pr.headSha, prState: pr.state, reviewDecision: pr.reviewDecision,
     status: closed ? 'closed' : submitted ? 'pr_submitted' : 'unknown', lastError: pr.warnings.join('；') };
+}
+
+async function finalizeMaintainerIssuePush(task, viewer) {
+  if (task.operation !== 'push' || task.workflowRole !== 'maintainer' || task.kind !== 'issue') return null;
+  const detail = await gh.getItemDetail(task);
+  if (detail.state === 'closed') return { status: 'closed', itemState: 'closed' };
+
+  const previousComments = new Set(task.evidence?.preexistingCommentUrls || []);
+  const reply = detail.comments.find(comment => comment.author?.toLowerCase() === viewer.toLowerCase() &&
+    (!previousComments.size || !previousComments.has(comment.url)));
+  if (!reply) {
+    return { status: 'unknown', lastError: '未找到本次 Push & Reply 的 GitHub 回复，Issue 保持打开' };
+  }
+
+  const evidence = { ...task.evidence, commentUrl: reply.url };
+  try {
+    await gh.postReplyAndClose({
+      repo: task.repo,
+      kind: task.kind,
+      number: task.number,
+      body: '',
+      close: true,
+      closeOnly: true,
+      viewer,
+      item: detail,
+      evidence,
+    });
+  } catch (error) {
+    return { status: 'failed', lastError: `自动关闭 Issue 失败：${error.message}`, evidencePatch: evidence };
+  }
+  return { status: 'closed', itemState: 'closed', lastReplyUrl: reply.url, evidencePatch: evidence };
 }
 
 function directBusy(record) {
@@ -210,7 +242,7 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
       ? []
       : await gh.discoverContributionGuides({ localPath, repo, ref: base, viewer });
     const prompt = buildSolvePrompt({ ...data, operation, guides });
-    return { ...data, prompt, title: `${operation === 'verify' ? '核查 ' : ''}#${detail.number} ${detail.title}`.slice(0, 100) };
+    return { ...data, guides, prompt, title: `${operation === 'verify' ? '核查 ' : ''}#${detail.number} ${detail.title}`.slice(0, 100) };
   }
 
   async function confirmDispatch(input, projectId) {
@@ -249,9 +281,13 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
     const prepared = await prepare(input, operation);
     if (input.preview) return { ...prepared, preview: true };
     const { repo, kind, number, viewer, workflowRole, localPath, binding, gitInfo, title, detail, targetVersion, base } = prepared;
+    let claim;
+    if (operation === 'solve' && workflowRole === 'contributor' && kind === 'issue') {
+      claim = await gh.claimIssue({ repo, number, viewer, guides: prepared.guides || [] });
+    }
     const task = { platform, host, repo, kind, number, viewer, workflowRole, operation, title, localPath, binding,
       taskId: randomUUID(), runId: randomUUID(), sessionId: '', status: 'dispatching', branch: gitInfo.branch,
-      targetVersion, versionSource: 'explicit', evidence: {}, lastError: '', base, head: detail.headRef, headRepo: detail.headRepo,
+      targetVersion, versionSource: 'explicit', evidence: claim ? { claim } : {}, lastError: '', base, head: detail.headRef, headRepo: detail.headRepo,
       headSha: detail.headSha, originalHeadSha: detail.headSha, prNumber: kind === 'pr' ? number : null, prUrl: kind === 'pr' ? detail.url : '',
       createdAt: new Date().toISOString() };
     store.update(state => {
@@ -272,10 +308,13 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
     const task = current(store.load(), input, viewer);
     const { outcome, operation, stage, prUrl } = input;
     const push = operation === 'push';
+    const maintainerIssuePush = push && task.workflowRole === 'maintainer' && task.kind === 'issue';
+    const acceptedPushStages = maintainerIssuePush ? ['pr_submitted', 'closed', 'review'] : ['pr_submitted', 'closed'];
+    const normalizedStage = maintainerIssuePush && stage === 'review' ? 'closed' : stage;
     if (operation !== task.operation || input.kind !== task.kind || input.repo !== task.repo || Number(input.number) !== task.number ||
         !['succeeded', 'failed', 'cancelled', 'unknown'].includes(outcome) || (!push && prUrl) ||
-        (stage && !(push ? ['pr_submitted', 'closed'] : ['review']).includes(stage))) throw new Error('条目或阶段不匹配');
-    const signature = JSON.stringify([outcome, stage, prUrl, input.error]);
+        (stage && !(push ? acceptedPushStages : ['review']).includes(stage))) throw new Error('条目或阶段不匹配');
+    const signature = JSON.stringify([outcome, normalizedStage, prUrl, input.error]);
     function duplicate(entry) {
       if (!entry.outcome) return false;
       if (entry.signature !== signature) throw new Error('与已记录的结果冲突');
@@ -284,8 +323,14 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
     if (duplicate(task)) return { ok: true, task };
     let patch = { status: outcome, lastError: input.error || '' };
     if (push && outcome !== 'cancelled') {
-      const facts = await remoteFacts(task, prUrl);
-      if (facts.status !== 'unknown' || outcome !== 'failed' || task.workflowRole === 'contributor') patch = { ...patch, ...facts };
+      const completed = ['succeeded', 'unknown'].includes(outcome) && maintainerIssuePush
+        ? await finalizeMaintainerIssuePush(task, viewer)
+        : null;
+      if (completed) patch = { ...patch, ...completed };
+      else {
+        const facts = await remoteFacts(task, prUrl);
+        if (facts.status !== 'unknown' || outcome !== 'failed' || task.workflowRole === 'contributor') patch = { ...patch, ...facts };
+      }
     } else if (outcome === 'succeeded') {
       patch.status = 'review';
       if (task.workflowRole === 'contributor' && operation === 'solve') {
@@ -298,8 +343,9 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
       if (duplicate(entry)) return;
       if (!['dispatching', 'running', 'pushing', 'unknown'].includes(entry.status)) throw new Error('任务阶段已结束');
       if (input.sessionId) entry.reportedSession = input.sessionId;
-      Object.assign(entry, patch, { outcome, signature });
-      if (push) Object.assign(entry.evidence, patch);
+      const { evidencePatch, ...taskPatch } = patch;
+      Object.assign(entry, taskPatch, { outcome, signature });
+      if (push) Object.assign(entry.evidence, evidencePatch || taskPatch);
     });
   }
 
@@ -339,6 +385,13 @@ export function createPatchPierApi({ platform = 'agy', store = new PluginStateSt
     const baseline = author ? item.headSha : `refs/remotes/${binding.upstream ? 'upstream' : 'origin'}/${task.base}`;
     const commits = await gh.checkIdentity(localPath, viewer, baseline);
     const evidence = { ...task.evidence, commits, localHead: info.shortSha, statusShort: info.statusShort };
+    if (workflowRole === 'maintainer' && kind === 'issue' && !evidence.preexistingCommentUrls) {
+      const detail = await gh.getItemDetail(task);
+      evidence.preexistingCommentUrls = detail.comments
+        .filter(comment => comment.author?.toLowerCase() === viewer.toLowerCase())
+        .map(comment => comment.url)
+        .filter(Boolean);
+    }
     if (retry) {
       const facts = await remoteFacts(task);
       if (facts.status !== 'unknown') return change(input, viewer, entry => Object.assign(entry, facts));

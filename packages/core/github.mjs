@@ -858,6 +858,54 @@ export async function getItemDetail({ repo, kind = 'issue', number }) {
   };
 }
 
+function claimRule(guides = []) {
+  const text = guides.map(guide => guide?.text || '').join('\n');
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    if (!/(?:claim|take|assign|认领|领取|报名|指派|分配)/i.test(line)) continue;
+    const command = line.match(/[`'“](\/[\w-]+(?:\s+[^`'”\n]+)?)['`”]/)?.[1]?.trim() ||
+      line.match(/(^|\s)(\/[\w-]+(?:\s+@[\w-]+)?)(?=\s|$)/)?.[2]?.trim();
+    if (command) return { method: 'comment', command };
+    if (/(?:assign yourself|self-assign|指派给自己|分配给自己|把自己加入.*assignee)/i.test(line)) {
+      return { method: 'assigned' };
+    }
+  }
+  return null;
+}
+
+export async function claimIssue({ repo, number, viewer, guides = [] }) {
+  const slug = normalizeRepoSlug(repo);
+  const num = Number(number);
+  if (!isValidRepoSlug(slug) || !Number.isInteger(num) || num <= 0 || !viewer) throw new Error('Issue 认领参数无效');
+  const item = await getItem({ repo: slug, kind: 'issue', number: num });
+  const assignees = item.assignees || [];
+  if (assignees.some(user => user.login.toLowerCase() !== viewer.toLowerCase())) {
+    throw new Error(`该 Issue 已指派给 ${assignees.map(user => `@${user.login}`).join('、')}，不能参与贡献`);
+  }
+  if (assignees.some(user => user.login.toLowerCase() === viewer.toLowerCase())) {
+    return { claimed: false, method: 'assigned', item };
+  }
+
+  const rule = claimRule(guides);
+  if (rule?.method === 'comment') {
+    const command = rule.command;
+    const comment = await runGhJson(['api', `repos/${slug}/issues/${num}/comments`, '-X', 'POST', '--input', '-'], {
+      input: JSON.stringify({ body: command }),
+    });
+    if (!comment?.html_url) throw new Error('认领评论结果未知');
+    return { claimed: true, method: 'comment', command, commentUrl: comment.html_url, item };
+  }
+  if (rule?.method === 'assigned') {
+    const response = await runGhJson(['api', `repos/${slug}/issues/${num}/assignees`, '-X', 'POST', '--input', '-'], {
+      input: JSON.stringify({ assignees: [viewer] }),
+    });
+    const assigned = Array.isArray(response?.assignees) && response.assignees.some(user => user?.login?.toLowerCase() === viewer.toLowerCase());
+    if (!assigned) throw new Error('Issue 自指派未确认，请刷新后重试');
+    return { claimed: true, method: 'assigned', item: { ...item, assignees: response.assignees } };
+  }
+  return { claimed: false, method: 'not-required', item };
+}
+
 export async function postReplyAndClose({
   repo,
   kind = 'issue',
