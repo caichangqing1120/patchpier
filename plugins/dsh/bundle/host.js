@@ -831,6 +831,50 @@ async function getItemDetail({ repo, kind = "issue", number }) {
     }))
   };
 }
+function claimRule(guides = []) {
+  const text = guides.map((guide) => guide?.text || "").join("\n");
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    if (!/(?:claim|take|assign|认领|领取|报名|指派|分配)/i.test(line)) continue;
+    const command = line.match(/[`'“](\/[\w-]+(?:\s+[^`'”\n]+)?)['`”]/)?.[1]?.trim() || line.match(/(^|\s)(\/[\w-]+(?:\s+@[\w-]+)?)(?=\s|$)/)?.[2]?.trim();
+    if (command) return { method: "comment", command };
+    if (/(?:assign yourself|self-assign|指派给自己|分配给自己|把自己加入.*assignee)/i.test(line)) {
+      return { method: "assigned" };
+    }
+  }
+  return null;
+}
+async function claimIssue({ repo, number, viewer, guides = [] }) {
+  const slug = normalizeRepoSlug(repo);
+  const num = Number(number);
+  if (!isValidRepoSlug(slug) || !Number.isInteger(num) || num <= 0 || !viewer) throw new Error("Issue \u8BA4\u9886\u53C2\u6570\u65E0\u6548");
+  const item = await getItem({ repo: slug, kind: "issue", number: num });
+  const assignees = item.assignees || [];
+  if (assignees.some((user) => user.login.toLowerCase() !== viewer.toLowerCase())) {
+    throw new Error(`\u8BE5 Issue \u5DF2\u6307\u6D3E\u7ED9 ${assignees.map((user) => `@${user.login}`).join("\u3001")}\uFF0C\u4E0D\u80FD\u53C2\u4E0E\u8D21\u732E`);
+  }
+  if (assignees.some((user) => user.login.toLowerCase() === viewer.toLowerCase())) {
+    return { claimed: false, method: "assigned", item };
+  }
+  const rule = claimRule(guides);
+  if (rule?.method === "comment") {
+    const command = rule.command;
+    const comment = await runGhJson(["api", `repos/${slug}/issues/${num}/comments`, "-X", "POST", "--input", "-"], {
+      input: JSON.stringify({ body: command })
+    });
+    if (!comment?.html_url) throw new Error("\u8BA4\u9886\u8BC4\u8BBA\u7ED3\u679C\u672A\u77E5");
+    return { claimed: true, method: "comment", command, commentUrl: comment.html_url, item };
+  }
+  if (rule?.method === "assigned") {
+    const response = await runGhJson(["api", `repos/${slug}/issues/${num}/assignees`, "-X", "POST", "--input", "-"], {
+      input: JSON.stringify({ assignees: [viewer] })
+    });
+    const assigned = Array.isArray(response?.assignees) && response.assignees.some((user) => user?.login?.toLowerCase() === viewer.toLowerCase());
+    if (!assigned) throw new Error("Issue \u81EA\u6307\u6D3E\u672A\u786E\u8BA4\uFF0C\u8BF7\u5237\u65B0\u540E\u91CD\u8BD5");
+    return { claimed: true, method: "assigned", item: { ...item, assignees: response.assignees } };
+  }
+  return { claimed: false, method: "not-required", item };
+}
 async function postReplyAndClose({
   repo,
   kind = "issue",
@@ -1518,15 +1562,16 @@ function formatItemBlock(detail, relatedCommits) {
 function buildSolvePrompt(options) {
   const { repo, detail, localPath, guides, workflowRole = "maintainer", operation, base } = options;
   const verify = operation === "verify" || workflowRole === "reviewer";
+  const prReview = verify && detail?.kind === "pr";
   const assignees = (detail?.assignees || []).map((a) => `@${a.login}`).join(", ");
   const header = [
     `${repo}#${detail.number}`,
     `\u5DE5\u4F5C\u76EE\u5F55\uFF1A${localPath || "\u4EC5\u8FDC\u7AEF\u53EA\u8BFB"}`,
     assignees && `\u6307\u6D3E\uFF1A${assignees}`
   ].filter(Boolean).join(" \xB7 ");
-  const instructions = verify ? "\u53EA\u8BFB\u6838\u67E5\uFF0C\u4E0D\u8981\u64C5\u81EA\u6539\u4EE3\u7801\u6216\u5173\u95ED Issue\u3002\u6309\u9A8C\u6536\u6761\u4EF6\u9010\u9879\u9605\u8BFB\u6E90\u7801\u3001\u6D4B\u8BD5\u548C\u5386\u53F2\uFF0C\u62A5\u544A\u6587\u4EF6\u3001\u8BC1\u636E\u3001\u7F3A\u53E3\u548C\u672A\u9A8C\u8BC1\u9879\uFF0C\u4E0D\u505A\u4EFB\u4F55\u5199\u5165\u3002" : workflowRole === "contributor" ? `\u5B9A\u4F4D\u6839\u56E0\u3001\u5B9E\u73B0\u5E76\u8865\u6D4B\uFF0C\u6C47\u62A5\u6539\u52A8\u3001\u6D4B\u8BD5\u7ED3\u679C\u3001\u672A\u9A8C\u8BC1\u9879\u4E0E PR \u8349\u7A3F\uFF0C\u7B49\u5F85\u5BA1\u9605\u3002\u4E0D\u8981\u6267\u884C \`git push\` \u6216\u4EFB\u4F55 GitHub \u5199\u64CD\u4F5C\u3002
+  const instructions = prReview ? "\u53EA\u8BFB\u5BA1\u9605\u8FD9\u4E2A PR\uFF0C\u4E0D\u8981\u64C5\u81EA\u4FEE\u6539\u4EE3\u7801\u3001\u63D0\u4EA4 Review\u3001\u5408\u5E76\u6216\u5173\u95ED PR\u3002\u5148\u6838\u5BF9\u5F53\u524D PR head SHA\u3001base \u5206\u652F\u3001\u5206\u652F\u65B0\u9C9C\u5EA6\u3001\u51B2\u7A81\u72B6\u6001\u548C CI \u662F\u5426\u786E\u5B9E\u8FD0\u884C\u5728\u5F53\u524D head\u3002\u6309 8 \u4E2A\u7EF4\u5EA6\u5BA1\u67E5\uFF1A\u67B6\u6784\u4E0E\u5206\u5C42\u3001\u5E76\u53D1\u4E0E\u751F\u547D\u5468\u671F\u3001\u5B89\u5168\u4E0E\u6743\u9650\u3001\u65E2\u6709\u4E0D\u53D8\u91CF\u4E0E\u517C\u5BB9\u6027\u3001\u6709\u6548\u8BED\u4E49\u4E0E\u8FB9\u754C\u3001\u6027\u80FD\u4E0E\u6709\u754C\u6027\u3001\u53CD\u4F8B\u4E0E\u56DE\u5F52\u6D4B\u8BD5\u3001\u6587\u6863\u4E0E\u53EF\u7EF4\u62A4\u6027\u3002\u8F93\u51FA\u4E00\u4EFD\u7EDF\u4E00\u7684 Review \u8349\u7A3F\uFF0C\u5148\u7ED9\u7ED3\u8BBA\uFF0C\u518D\u5217\u963B\u585E\u95EE\u9898\uFF0C\u6BCF\u9879\u5305\u542B `path:line`\u3001\u89E6\u53D1\u6761\u4EF6\u3001\u5B9E\u9645\u5F71\u54CD\u3001\u4FEE\u590D\u65B9\u5411\u548C\u9700\u8981\u8865\u7684\u53CD\u4F8B\u6D4B\u8BD5\uFF0C\u6700\u540E\u5355\u5217\u975E\u963B\u585E\u5EFA\u8BAE\u3001\u4EA7\u54C1\u51B3\u7B56\u9879\u548C\u672A\u9A8C\u8BC1\u8FB9\u754C\u3002\u533A\u5206 main \u57FA\u7EBF\u5931\u8D25\u4E0E PR \u5F15\u5165\u7684\u5931\u8D25\u3002\u4E0D\u8981\u5206\u6563\u53D1\u8868\u884C\u5185\u8BC4\u8BBA\u3002" : verify ? "\u53EA\u8BFB\u6838\u67E5\uFF0C\u4E0D\u8981\u64C5\u81EA\u6539\u4EE3\u7801\u6216\u5173\u95ED Issue\u3002\u6309\u9A8C\u6536\u6761\u4EF6\u9010\u9879\u9605\u8BFB\u6E90\u7801\u3001\u6D4B\u8BD5\u548C\u5386\u53F2\uFF0C\u62A5\u544A\u6587\u4EF6\u3001\u8BC1\u636E\u3001\u7F3A\u53E3\u548C\u672A\u9A8C\u8BC1\u9879\uFF0C\u4E0D\u505A\u4EFB\u4F55\u5199\u5165\u3002" : workflowRole === "contributor" ? `\u5B9A\u4F4D\u6839\u56E0\u3001\u5B9E\u73B0\u5E76\u8865\u6D4B\uFF0C\u6C47\u62A5\u6539\u52A8\u3001\u6D4B\u8BD5\u7ED3\u679C\u3001\u672A\u9A8C\u8BC1\u9879\u4E0E PR \u8349\u7A3F\uFF0C\u7B49\u5F85\u5BA1\u9605\u3002\u4E0D\u8981\u6267\u884C \`git push\` \u6216\u4EFB\u4F55 GitHub \u5199\u64CD\u4F5C\u3002
 \u5916\u90E8\u8D21\u732E\u8981\u6C42\uFF1A
-1. \u4E25\u683C\u9075\u5B88\u539F\u9879\u76EE\u8D21\u732E\u89C4\u8303\uFF08\u524D\u7F6E\u534F\u4F5C\u6D41\u7A0B\u3001\u4EE3\u7801\u8FB9\u754C\u3001\u683C\u5F0F/\u6D4B\u8BD5\u95E8\u7981\u3001\u63D0\u4EA4\u683C\u5F0F\u4E0E PR \u6A21\u677F\uFF0CPR \u6B63\u6587\u542B Fixes #${detail.number}\uFF09\u3002\u82E5\u5B58\u5728\u672A\u5B8C\u6210\u7684\u524D\u7F6E\u6C9F\u901A/\u8BA4\u9886\u6216\u5DF2\u6709\u4ED6\u4EBA\u6307\u6D3E\uFF0C\u5728\u6C47\u62A5\u4E2D\u63D0\u9192\u7528\u6237\u786E\u8BA4\uFF0C\u672C\u9636\u6BB5\u4E0D\u5411\u8FDC\u7AEF\u53D1\u8BC4\u8BBA\u3002
+1. \u5148\u8BFB\u53D6\u5E76\u9075\u5B88\u539F\u9879\u76EE\u8D21\u732E\u89C4\u8303\uFF08\u524D\u7F6E\u534F\u4F5C\u6D41\u7A0B\u3001\u8BA4\u9886\u65B9\u5F0F\u3001\u4EE3\u7801\u8FB9\u754C\u3001\u683C\u5F0F/\u6D4B\u8BD5\u95E8\u7981\u3001\u63D0\u4EA4\u683C\u5F0F\u4E0E PR \u6A21\u677F\uFF0CPR \u6B63\u6587\u542B Fixes #${detail.number}\uFF09\u3002\u4ED3\u5E93\u660E\u786E\u8981\u6C42\u8BA4\u9886\u65F6\uFF0C\u70B9\u51FB\u89E3\u51B3\u4F1A\u6309\u89C4\u5219\u81EA\u52A8\u8BA4\u9886\u3002\u4ED3\u5E93\u6CA1\u6709\u8BA4\u9886\u8981\u6C42\u65F6\u76F4\u63A5\u5F00\u59CB\u3002
 2. \u810F\u76EE\u5F55\u7ACB\u5373\u6682\u505C\uFF0C\u4E0D stash/reset \u6216\u6E05\u7406 .env\uFF1B\u57FA\u4E8E\u4E0A\u6E38 ${base} \u5EFA\u72EC\u7ACB\u5206\u652F\u3002\u5B8C\u6210\u540E\u7B49\u5F85 push & pr\u3002` : workflowRole === "author" ? `\u4EC5\u5728\u672C\u4EBA\u539F PR \u5206\u652F ${detail.headRef} \u9010\u6761\u6838\u67E5\u8BC4\u8BBA\u3001\u8BC4\u5BA1\u4E0E\u884C\u5185\u7EBF\u7A0B\u5E76\u8865\u6D4B\uFF0C\u9075\u5FAA\u539F\u9879\u76EE\u8D21\u732E\u89C4\u8303\uFF0C\u4E0D\u8981\u6267\u884C \`git push\` \u6216\u4EFB\u4F55 GitHub \u5199\u64CD\u4F5C\uFF0C\u5B8C\u6210\u540E\u7B49\u5F85\u63A8\u9001\u66F4\u65B0\u3002` : "\u5B9A\u4F4D\u6839\u56E0\u3001\u5B9E\u73B0\u5E76\u8865\u6D4B\uFF0C\u62A5\u544A\u6539\u52A8\u3001\u6D4B\u8BD5\u7ED3\u679C\u3001\u672A\u9A8C\u8BC1\u9879\u548C\u56DE\u590D\u8349\u7A3F\uFF0C\u7B49\u5F85\u5BA1\u9605\u3002\u4E0D\u8981\u6267\u884C `git push` \u6216\u4EFB\u4F55 GitHub \u5199\u64CD\u4F5C\uFF0C\u5B8C\u6210\u540E\u7B49\u5F85 push & reply\u3002";
   return [
     header,
@@ -1542,7 +1587,7 @@ function buildPushAndReplyMessage(options) {
   const contribute = workflowRole === "contributor";
   const author = workflowRole === "author";
   const remoteNote = forkRemote ? `\uFF08\u672C\u5730\u8FDC\u7AEF ${forkRemote}\uFF09` : "";
-  const action = contribute ? `${forkRepo ? `\u4EC5\u63A8\u5230 ${forkRepo}${remoteNote}` : `\u4EC5\u5728\u5DF2\u83B7\u51C6\u540E\u6267\u884C gh repo fork ${repo} --clone=false --remote=false\uFF0C\u6838\u5B9E\u672C\u4EBA Fork \u548C parent`}\u3002\u4E25\u683C\u6309\u539F\u9879\u76EE\u8D21\u732E\u89C4\u8303\u7684\u63D0\u4EA4\u683C\u5F0F\u63D0\u4EA4\u5E76\u7CBE\u786E\u67E5\u91CD\u540E\uFF0C\u5411 ${repo}:${base} \u63D0\u4EA4 Ready PR\uFF08\u6309\u539F\u9879\u76EE PR \u6A21\u677F\u9010\u8282\u586B\u5199\u5E76\u5305\u542B Fixes #${number}\uFF0C\u4E0D\u7528 --draft\uFF0C\u4E0D\u5173\u4E0A\u6E38 Issue\uFF09\u3002\u56DE\u62A5 prUrl\u3002` : author ? `\u53EA\u66F4\u65B0 ${forkRepo}:${branch}${remoteNote} \u539F PR \u5206\u652F\uFF0C\u4E0D\u91CD\u590D\u5EFA PR\uFF0C\u4E0D\u5408\u5E76\u3002` : kind === "pr" ? "\u63A8\u9001\u786E\u8BA4\u7684\u6539\u52A8\uFF0C\u6838\u5BF9\u539F PR head \u540E\u6309\u83B7\u51C6\u65B9\u5F0F\u5408\u5E76\uFF0C\u786E\u8BA4\u5408\u5E76\u540E\u8BC4\u8BBA\u3002" : `\u63A8\u9001\u540E\u6309\u771F\u5B9E\u77ED SHA \u56DE\u590D\uFF0C\u518D\u6267\u884C gh issue close ${number} --repo ${repo} --reason completed\u3002`;
+  const action = contribute ? `${forkRepo ? `\u4EC5\u63A8\u5230 ${forkRepo}${remoteNote}` : `\u4EC5\u5728\u5DF2\u83B7\u51C6\u540E\u6267\u884C gh repo fork ${repo} --clone=false --remote=false\uFF0C\u6838\u5B9E\u672C\u4EBA Fork \u548C parent`}\u3002\u4E25\u683C\u6309\u539F\u9879\u76EE\u8D21\u732E\u89C4\u8303\u7684\u63D0\u4EA4\u683C\u5F0F\u63D0\u4EA4\u5E76\u7CBE\u786E\u67E5\u91CD\u540E\uFF0C\u5411 ${repo}:${base} \u63D0\u4EA4 Ready PR\uFF08\u6309\u539F\u9879\u76EE PR \u6A21\u677F\u9010\u8282\u586B\u5199\u5E76\u5305\u542B Fixes #${number}\uFF0C\u4E0D\u7528 --draft\uFF0C\u4E0D\u5173\u4E0A\u6E38 Issue\uFF09\u3002\u56DE\u62A5 prUrl\u3002` : author ? `\u53EA\u66F4\u65B0 ${forkRepo}:${branch}${remoteNote} \u539F PR \u5206\u652F\uFF0C\u4E0D\u91CD\u590D\u5EFA PR\uFF0C\u4E0D\u5408\u5E76\u3002` : kind === "pr" ? "\u63A8\u9001\u786E\u8BA4\u7684\u6539\u52A8\uFF0C\u6838\u5BF9\u539F PR head \u540E\u6309\u83B7\u51C6\u65B9\u5F0F\u5408\u5E76\uFF0C\u786E\u8BA4\u5408\u5E76\u540E\u8BC4\u8BBA\u3002" : `\u63A8\u9001\u540E\u6309 Issue \u539F\u8BED\u8A00\u53D1\u5E03\u4E94\u6BB5\u5F0F\u5B8C\u6210\u56DE\u590D\uFF0C\u5185\u5BB9\u4F9D\u6B21\u5305\u542B\u771F\u5B9E\u77ED SHA \u4E0E\u76EE\u6807\u7248\u672C\u3001\u6839\u56E0\u3001\u4FEE\u590D\u3001\u9A8C\u8BC1\u8303\u56F4\u4E0E\u672A\u9A8C\u8BC1\u8FB9\u754C\u3001\u5347\u7EA7\u590D\u9A8C\u5165\u53E3\u3002\u786E\u8BA4\u56DE\u590D\u5DF2\u8BFB\u56DE\u540E\u6267\u884C gh issue close ${number} --repo ${repo} --reason completed\uFF0C\u5E76\u5728 Issue \u5DF2\u5173\u95ED\u540E\u4E0A\u62A5 stage=closed\u3002`;
   const hasEvidence = evidence && Object.keys(evidence).length > 0;
   return [
     contribute ? "push & pr" : author ? "\u63A8\u9001\u66F4\u65B0" : "push & reply",
@@ -1597,8 +1642,9 @@ function config(state) {
 function callback(task) {
   if (task.platform !== "codex") return "";
   const { taskId, runId, repo, kind, number, operation } = task;
+  const stage = operation === "solve" || operation === "verify" ? "review" : kind === "issue" && task.workflowRole === "maintainer" ? "closed" : "pr_submitted";
   return `
-\u9636\u6BB5\u7ED3\u675F\u65F6\u901A\u8FC7 patchpier_report_stage_done \u4E0A\u62A5\u672C\u9636\u6BB5\u7ED3\u679C\uFF0C\u53C2\u6570 ${JSON.stringify({ taskId, runId, repo, kind, number, operation })}\uFF0C\u9644 outcome=succeeded/failed/cancelled/unknown \u548C\u5B9E\u9645 prUrl \u6216 error\u3002\u4E0D\u5F97\u4EE3\u66FF\u4E0B\u4E00\u9636\u6BB5\u6388\u6743\u3002`;
+\u9636\u6BB5\u7ED3\u675F\u65F6\u901A\u8FC7 patchpier_report_stage_done \u4E0A\u62A5\u672C\u9636\u6BB5\u7ED3\u679C\uFF0C\u53C2\u6570 ${JSON.stringify({ taskId, runId, repo, kind, number, operation })}\uFF0C\u9644 outcome=succeeded/failed/cancelled/unknown\u3001stage=${stage}\uFF08\u7EF4\u62A4\u8005 Issue \u7684\u65E7\u4F1A\u8BDD\u4E5F\u517C\u5BB9 stage=review\uFF09\u548C\u5B9E\u9645 prUrl \u6216 error\u3002\u4E0D\u5F97\u4EE3\u66FF\u4E0B\u4E00\u9636\u6BB5\u6388\u6743\u3002`;
 }
 async function remoteFacts(task, prUrl) {
   const facts = {};
@@ -1632,6 +1678,33 @@ async function remoteFacts(task, prUrl) {
     status: closed ? "closed" : submitted ? "pr_submitted" : "unknown",
     lastError: pr.warnings.join("\uFF1B")
   };
+}
+async function finalizeMaintainerIssuePush(task, viewer) {
+  if (task.operation !== "push" || task.workflowRole !== "maintainer" || task.kind !== "issue") return null;
+  const detail = await getItemDetail(task);
+  if (detail.state === "closed") return { status: "closed", itemState: "closed" };
+  const previousComments = new Set(task.evidence?.preexistingCommentUrls || []);
+  const reply = detail.comments.find((comment) => comment.author?.toLowerCase() === viewer.toLowerCase() && (!previousComments.size || !previousComments.has(comment.url)));
+  if (!reply) {
+    return { status: "unknown", lastError: "\u672A\u627E\u5230\u672C\u6B21 Push & Reply \u7684 GitHub \u56DE\u590D\uFF0CIssue \u4FDD\u6301\u6253\u5F00" };
+  }
+  const evidence = { ...task.evidence, commentUrl: reply.url };
+  try {
+    await postReplyAndClose({
+      repo: task.repo,
+      kind: task.kind,
+      number: task.number,
+      body: "",
+      close: true,
+      closeOnly: true,
+      viewer,
+      item: detail,
+      evidence
+    });
+  } catch (error) {
+    return { status: "failed", lastError: `\u81EA\u52A8\u5173\u95ED Issue \u5931\u8D25\uFF1A${error.message}`, evidencePatch: evidence };
+  }
+  return { status: "closed", itemState: "closed", lastReplyUrl: reply.url, evidencePatch: evidence };
 }
 function directBusy(record) {
   if (!record?.busy) return false;
@@ -1773,7 +1846,7 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
     }
     const guides = operation === "verify" || workflowRole === "reviewer" ? [] : await discoverContributionGuides({ localPath, repo, ref: base, viewer });
     const prompt = buildSolvePrompt({ ...data, operation, guides });
-    return { ...data, prompt, title: `${operation === "verify" ? "\u6838\u67E5 " : ""}#${detail.number} ${detail.title}`.slice(0, 100) };
+    return { ...data, guides, prompt, title: `${operation === "verify" ? "\u6838\u67E5 " : ""}#${detail.number} ${detail.title}`.slice(0, 100) };
   }
   async function confirmDispatch(input, projectId) {
     const viewer = await identity(input);
@@ -1809,6 +1882,10 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
     const prepared = await prepare(input, operation);
     if (input.preview) return { ...prepared, preview: true };
     const { repo, kind, number, viewer, workflowRole, localPath, binding, gitInfo, title, detail, targetVersion, base } = prepared;
+    let claim;
+    if (operation === "solve" && workflowRole === "contributor" && kind === "issue") {
+      claim = await claimIssue({ repo, number, viewer, guides: prepared.guides || [] });
+    }
     const task = {
       platform,
       host,
@@ -1828,7 +1905,7 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
       branch: gitInfo.branch,
       targetVersion,
       versionSource: "explicit",
-      evidence: {},
+      evidence: claim ? { claim } : {},
       lastError: "",
       base,
       head: detail.headRef,
@@ -1855,8 +1932,11 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
     const task = current(store.load(), input, viewer);
     const { outcome, operation, stage, prUrl } = input;
     const push = operation === "push";
-    if (operation !== task.operation || input.kind !== task.kind || input.repo !== task.repo || Number(input.number) !== task.number || !["succeeded", "failed", "cancelled", "unknown"].includes(outcome) || !push && prUrl || stage && !(push ? ["pr_submitted", "closed"] : ["review"]).includes(stage)) throw new Error("\u6761\u76EE\u6216\u9636\u6BB5\u4E0D\u5339\u914D");
-    const signature = JSON.stringify([outcome, stage, prUrl, input.error]);
+    const maintainerIssuePush = push && task.workflowRole === "maintainer" && task.kind === "issue";
+    const acceptedPushStages = maintainerIssuePush ? ["pr_submitted", "closed", "review"] : ["pr_submitted", "closed"];
+    const normalizedStage = maintainerIssuePush && stage === "review" ? "closed" : stage;
+    if (operation !== task.operation || input.kind !== task.kind || input.repo !== task.repo || Number(input.number) !== task.number || !["succeeded", "failed", "cancelled", "unknown"].includes(outcome) || !push && prUrl || stage && !(push ? acceptedPushStages : ["review"]).includes(stage)) throw new Error("\u6761\u76EE\u6216\u9636\u6BB5\u4E0D\u5339\u914D");
+    const signature = JSON.stringify([outcome, normalizedStage, prUrl, input.error]);
     function duplicate(entry) {
       if (!entry.outcome) return false;
       if (entry.signature !== signature) throw new Error("\u4E0E\u5DF2\u8BB0\u5F55\u7684\u7ED3\u679C\u51B2\u7A81");
@@ -1865,8 +1945,12 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
     if (duplicate(task)) return { ok: true, task };
     let patch = { status: outcome, lastError: input.error || "" };
     if (push && outcome !== "cancelled") {
-      const facts = await remoteFacts(task, prUrl);
-      if (facts.status !== "unknown" || outcome !== "failed" || task.workflowRole === "contributor") patch = { ...patch, ...facts };
+      const completed = ["succeeded", "unknown"].includes(outcome) && maintainerIssuePush ? await finalizeMaintainerIssuePush(task, viewer) : null;
+      if (completed) patch = { ...patch, ...completed };
+      else {
+        const facts = await remoteFacts(task, prUrl);
+        if (facts.status !== "unknown" || outcome !== "failed" || task.workflowRole === "contributor") patch = { ...patch, ...facts };
+      }
     } else if (outcome === "succeeded") {
       patch.status = "review";
       if (task.workflowRole === "contributor" && operation === "solve") {
@@ -1879,8 +1963,9 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
       if (duplicate(entry)) return;
       if (!["dispatching", "running", "pushing", "unknown"].includes(entry.status)) throw new Error("\u4EFB\u52A1\u9636\u6BB5\u5DF2\u7ED3\u675F");
       if (input.sessionId) entry.reportedSession = input.sessionId;
-      Object.assign(entry, patch, { outcome, signature });
-      if (push) Object.assign(entry.evidence, patch);
+      const { evidencePatch, ...taskPatch } = patch;
+      Object.assign(entry, taskPatch, { outcome, signature });
+      if (push) Object.assign(entry.evidence, evidencePatch || taskPatch);
     });
   }
   async function triggerPushReply(input) {
@@ -1919,6 +2004,10 @@ function createPatchPierApi({ platform = "agy", store = new PluginStateStore(), 
     const baseline = author ? item.headSha : `refs/remotes/${binding.upstream ? "upstream" : "origin"}/${task.base}`;
     const commits = await checkIdentity(localPath, viewer, baseline);
     const evidence = { ...task.evidence, commits, localHead: info.shortSha, statusShort: info.statusShort };
+    if (workflowRole === "maintainer" && kind === "issue" && !evidence.preexistingCommentUrls) {
+      const detail = await getItemDetail(task);
+      evidence.preexistingCommentUrls = detail.comments.filter((comment) => comment.author?.toLowerCase() === viewer.toLowerCase()).map((comment) => comment.url).filter(Boolean);
+    }
     if (retry) {
       const facts = await remoteFacts(task);
       if (facts.status !== "unknown") return change(input, viewer, (entry) => Object.assign(entry, facts));

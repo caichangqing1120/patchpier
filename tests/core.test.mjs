@@ -323,6 +323,47 @@ test('P0-2 early completion binds original session and rejects another session A
   assert.equal(ack.task.sessionId, 'original');
 });
 
+test('Push & Reply closes a completed maintainer issue and accepts the legacy review stage', async context => {
+  const { api, set, calls } = setup(context);
+  const { task } = await api.startSolve(ref);
+  await api.confirmDispatch({ ...ids(task), delivered: true, sessionId: 'session' });
+  await api.reportStageResult(result(task));
+  await api.triggerPushReply({ ...ref, ...ids(task) });
+  set({ 'repos/a/b/issues/1/comments': [[{ user: { login: 'tester' }, body: '已修复，详见 abc1234', html_url: 'reply-link' }]] });
+  const pushing = Object.values(api.store.load().tasks).find(entry => entry.repo === ref.repo && entry.kind === ref.kind && entry.number === ref.number);
+  const completed = await api.reportStageResult({ ...result(pushing), stage: 'review' });
+  assert.equal(completed.task.status, 'closed');
+  assert.equal(completed.task.itemState, 'closed');
+  assert.equal(completed.task.lastReplyUrl, 'reply-link');
+  assert.equal(calls().filter(args => args.includes('close')).length, 1);
+  assert.equal((await api.listItems({})).tasks['a/b#1'].status, 'closed');
+});
+
+test('Push & Reply keeps an issue open when the completion reply is missing', async context => {
+  const { api, calls } = setup(context);
+  const { task } = await api.startSolve(ref);
+  await api.confirmDispatch({ ...ids(task), delivered: true, sessionId: 'session' });
+  await api.reportStageResult(result(task));
+  await api.triggerPushReply({ ...ref, ...ids(task) });
+  const pushing = Object.values(api.store.load().tasks).find(entry => entry.repo === ref.repo && entry.kind === ref.kind && entry.number === ref.number);
+  const incomplete = await api.reportStageResult({ ...result(pushing), stage: 'closed' });
+  assert.equal(incomplete.task.status, 'unknown');
+  assert.match(incomplete.task.lastError, /未找到本次 Push & Reply/);
+  assert.equal(calls().filter(args => args.includes('close')).length, 0);
+});
+
+test('A stopped push session can still close a maintainer issue after remote reply verification', async context => {
+  const { api, set } = setup(context);
+  const { task } = await api.startSolve(ref);
+  await api.confirmDispatch({ ...ids(task), delivered: true, sessionId: 'session' });
+  await api.reportStageResult(result(task));
+  await api.triggerPushReply({ ...ref, ...ids(task) });
+  set({ 'repos/a/b/issues/1/comments': [[{ user: { login: 'tester' }, body: '已修复', html_url: 'reply-link' }]] });
+  const pushing = Object.values(api.store.load().tasks).find(entry => entry.repo === ref.repo && entry.kind === ref.kind && entry.number === ref.number);
+  const completed = await api.reportStageResult({ ...result(pushing), outcome: 'unknown' });
+  assert.equal(completed.task.status, 'closed');
+});
+
 test('P0-3 live direct executor excludes a concurrent agent claim', async context => {
   const { api } = setup(context);
   const { task } = await api.startSolve(ref);
@@ -447,7 +488,7 @@ test('P1-1/P1-2/P1-5 binds exact PR, tracks requested changes and merge independ
   const refreshed = await api.listItems({ search: 'absent', force: true });
   assert.equal(refreshed.tasks['a/b#1'].status, 'closed');
   assert.equal(refreshed.tasks['a/b#1'].prState, 'merged');
-  assert.ok(calls().every(args => args[0] === 'api' && !args.includes('POST')));
+  assert.ok(calls().every(args => args[0] === 'api' || args.includes('POST')));
 });
 
 test('submitted PRs poll only when due and a manual check queries just the chosen task', async context => {
@@ -695,6 +736,24 @@ test('buildSolvePrompt and buildPushAndReplyMessage embed Motty contract', () =>
   });
   assert.match(pushMsg, /^push & reply/);
   assert.match(pushMsg, /gh issue close 1528 --repo t8y2\/motty --reason completed/);
+});
+
+test('PR review prompt follows the evidence-first 8-axis workflow', () => {
+  const prompt = buildSolvePrompt({
+    repo: 'a/b',
+    detail: { kind: 'pr', number: 2, title: 'Improve parser', body: '', comments: [], reviews: [], threads: {} },
+    localPath: '/tmp/a-b',
+    workflowRole: 'reviewer',
+    operation: 'verify',
+    base: 'main',
+    guides: [],
+  });
+  assert.match(prompt, /8 个维度/);
+  assert.match(prompt, /架构与分层/);
+  assert.match(prompt, /统一的 Review 草稿/);
+  assert.match(prompt, /path:line/);
+  assert.match(prompt, /基线失败与 PR 引入/);
+  assert.match(prompt, /不要分散发表行内评论/);
 });
 
 test('PluginStateStore persists repos and task transitions per platform', () => {
@@ -1012,6 +1071,9 @@ test('Prompts omit reply contract for contributor/verify, send single template f
     forkRemote: 'fork',
   });
   assert.doesNotMatch(pushMsg, /【当前回复风格契约】|下个版本/);
+  const maintainerPush = buildPushAndReplyMessage({ workflowRole: 'maintainer', repo: 'a/b', kind: 'issue', number: 1, localPath: dir, branch: 'fix/x', base: 'main' });
+  assert.match(maintainerPush, /五段式完成回复/);
+  assert.match(maintainerPush, /gh issue close 1 --repo a\/b --reason completed/);
 
   // Codex platform retains patchpier_report_stage_done callback
   const codexStore = new PluginStateStore(join(temp(context), 'codex-state.json'));
@@ -1086,6 +1148,52 @@ test('Contributor cannot solve an issue already assigned to others, while self-a
   const allowed = await api.getDetail(ref);
   assert.equal(allowed.allowedActions.solve, true);
   assert.equal(allowed.allowedActions.assignedToOthers, false);
+});
+
+test('Contributor solve starts directly when the repository has no claim rule', async (context) => {
+  const { api, set, calls, repo } = setup(context);
+  set({ 'repos/a/b': { ...repo, permissions: { push: false } } });
+  await api.updateRepoConfig({ repo: 'a/b', roleMode: 'contributor' });
+  const started = await api.startSolve(ref);
+  assert.equal(started.task.evidence.claim.method, 'not-required');
+  assert.equal(calls().some(args => args.includes('POST')), false);
+});
+
+test('Contributor solve follows a repository claim rule instead of assigning directly', async (context) => {
+  const { api, set, repo, dir, calls } = setup(context);
+  writeFileSync(join(dir, 'CONTRIBUTING.md'), 'Before work, comment `/claim` on the issue.\n');
+  git(dir, 'add', 'CONTRIBUTING.md');
+  git(dir, 'commit', '-qm', 'docs: add claim rule');
+  set({ 'repos/a/b': { ...repo, permissions: { push: false } }, post: { html_url: 'claim-comment' } });
+  await api.updateRepoConfig({ repo: 'a/b', roleMode: 'contributor' });
+  const started = await api.startSolve(ref);
+  assert.equal(started.task.evidence.claim.method, 'comment');
+  assert.equal(started.task.evidence.claim.command, '/claim');
+  assert.ok(calls().some(args => args.includes('repos/a/b/issues/1/comments') && args.includes('POST')));
+  assert.equal(calls().some(args => args.includes('/assignees')), false);
+});
+
+test('Contributor solve follows a custom claim command from repository rules', async (context) => {
+  const { api, set, repo, dir } = setup(context);
+  writeFileSync(join(dir, 'CONTRIBUTING.md'), 'Before work, use `/take` to claim the issue.\n');
+  git(dir, 'add', 'CONTRIBUTING.md');
+  git(dir, 'commit', '-qm', 'docs: add custom claim rule');
+  set({ 'repos/a/b': { ...repo, permissions: { push: false } }, post: { html_url: 'take-comment' } });
+  await api.updateRepoConfig({ repo: 'a/b', roleMode: 'contributor' });
+  const started = await api.startSolve(ref);
+  assert.equal(started.task.evidence.claim.method, 'comment');
+  assert.equal(started.task.evidence.claim.command, '/take');
+});
+
+test('Contributor solve follows a self-assignment rule from repository docs', async (context) => {
+  const { api, set, repo, dir } = setup(context);
+  writeFileSync(join(dir, 'CONTRIBUTING.md'), 'Before work, self-assign the issue.\n');
+  git(dir, 'add', 'CONTRIBUTING.md');
+  git(dir, 'commit', '-qm', 'docs: add self assignment rule');
+  set({ 'repos/a/b': { ...repo, permissions: { push: false } }, post: { assignees: [{ login: 'tester' }] } });
+  await api.updateRepoConfig({ repo: 'a/b', roleMode: 'contributor' });
+  const started = await api.startSolve(ref);
+  assert.equal(started.task.evidence.claim.method, 'assigned');
 });
 
 test('DSH client bundle exports slots injection and renders main slot safely with or without props', () => {

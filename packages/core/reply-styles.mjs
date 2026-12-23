@@ -199,18 +199,21 @@ function formatItemBlock(detail, relatedCommits) {
 export function buildSolvePrompt(options) {
   const { repo, detail, localPath, guides, workflowRole = 'maintainer', operation, base } = options;
   const verify = operation === 'verify' || workflowRole === 'reviewer';
+  const prReview = verify && detail?.kind === 'pr';
   const assignees = (detail?.assignees || []).map(a => `@${a.login}`).join(', ');
   const header = [
     `${repo}#${detail.number}`,
     `工作目录：${localPath || '仅远端只读'}`,
     assignees && `指派：${assignees}`,
   ].filter(Boolean).join(' · ');
-  const instructions = verify
-    ? '只读核查，不要擅自改代码或关闭 Issue。按验收条件逐项阅读源码、测试和历史，报告文件、证据、缺口和未验证项，不做任何写入。'
+  const instructions = prReview
+    ? '只读审阅这个 PR，不要擅自修改代码、提交 Review、合并或关闭 PR。先核对当前 PR head SHA、base 分支、分支新鲜度、冲突状态和 CI 是否确实运行在当前 head。按 8 个维度审查：架构与分层、并发与生命周期、安全与权限、既有不变量与兼容性、有效语义与边界、性能与有界性、反例与回归测试、文档与可维护性。输出一份统一的 Review 草稿，先给结论，再列阻塞问题，每项包含 `path:line`、触发条件、实际影响、修复方向和需要补的反例测试，最后单列非阻塞建议、产品决策项和未验证边界。区分 main 基线失败与 PR 引入的失败。不要分散发表行内评论。'
+    : verify
+      ? '只读核查，不要擅自改代码或关闭 Issue。按验收条件逐项阅读源码、测试和历史，报告文件、证据、缺口和未验证项，不做任何写入。'
     : workflowRole === 'contributor'
       ? `定位根因、实现并补测，汇报改动、测试结果、未验证项与 PR 草稿，等待审阅。不要执行 \`git push\` 或任何 GitHub 写操作。\n` +
         `外部贡献要求：\n` +
-        `1. 严格遵守原项目贡献规范（前置协作流程、代码边界、格式/测试门禁、提交格式与 PR 模板，PR 正文含 Fixes #${detail.number}）。若存在未完成的前置沟通/认领或已有他人指派，在汇报中提醒用户确认，本阶段不向远端发评论。\n` +
+        `1. 先读取并遵守原项目贡献规范（前置协作流程、认领方式、代码边界、格式/测试门禁、提交格式与 PR 模板，PR 正文含 Fixes #${detail.number}）。仓库明确要求认领时，点击解决会按规则自动认领。仓库没有认领要求时直接开始。\n` +
         `2. 脏目录立即暂停，不 stash/reset 或清理 .env；基于上游 ${base} 建独立分支。完成后等待 push & pr。`
       : workflowRole === 'author'
         ? `仅在本人原 PR 分支 ${detail.headRef} 逐条核查评论、评审与行内线程并补测，遵循原项目贡献规范，不要执行 \`git push\` 或任何 GitHub 写操作，完成后等待推送更新。`
@@ -235,7 +238,8 @@ export function buildPushAndReplyMessage(options) {
   const action = contribute
     ? `${forkRepo ? `仅推到 ${forkRepo}${remoteNote}` : `仅在已获准后执行 gh repo fork ${repo} --clone=false --remote=false，核实本人 Fork 和 parent`}。严格按原项目贡献规范的提交格式提交并精确查重后，向 ${repo}:${base} 提交 Ready PR（按原项目 PR 模板逐节填写并包含 Fixes #${number}，不用 --draft，不关上游 Issue）。回报 prUrl。`
     : author ? `只更新 ${forkRepo}:${branch}${remoteNote} 原 PR 分支，不重复建 PR，不合并。`
-      : kind === 'pr' ? '推送确认的改动，核对原 PR head 后按获准方式合并，确认合并后评论。' : `推送后按真实短 SHA 回复，再执行 gh issue close ${number} --repo ${repo} --reason completed。`;
+      : kind === 'pr' ? '推送确认的改动，核对原 PR head 后按获准方式合并，确认合并后评论。'
+        : `推送后按 Issue 原语言发布五段式完成回复，内容依次包含真实短 SHA 与目标版本、根因、修复、验证范围与未验证边界、升级复验入口。确认回复已读回后执行 gh issue close ${number} --repo ${repo} --reason completed，并在 Issue 已关闭后上报 stage=closed。`;
   const hasEvidence = evidence && Object.keys(evidence).length > 0;
   return [
     contribute ? 'push & pr' : author ? '推送更新' : 'push & reply',
